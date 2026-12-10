@@ -18,3 +18,9 @@ __pycache__/
 
 # 打包输出（tools/build_xpi.py）
 /dist/
+
+# 后端服务日志（tools/serve.py）
+/logs/
+
+/browser-extension/
+build_browser_zip.py

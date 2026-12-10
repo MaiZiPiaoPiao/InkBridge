@@ -325,6 +325,29 @@
   font-family: "SF Mono", Consolas, monospace;
 }
 
+.ait-msg-content ul,
+.ait-msg-content ol {
+  margin: 0 0 8px;
+  padding-left: 20px;
+}
+
+.ait-msg-content li { margin: 2px 0; }
+
+.ait-msg-content li > ul,
+.ait-msg-content li > ol { margin: 2px 0 4px; }
+
+/* 回答卡顶部的提示（如论文过长已截断） */
+.ait-msg-note {
+  margin: 0 0 8px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: #fdf3ec;
+  color: #a0522d;
+  font-size: 11.5px;
+}
+
+.ait-msg-note[hidden] { display: none; }
+
 .ait-msg-content hr {
   border: none;
   border-top: 1px solid var(--ait-line);
@@ -381,9 +404,52 @@
 }
 
 .ait-input-wrap {
+  position: relative;   /* 命令列表相对输入框定位 */
   flex: 1;
   min-width: 0;
 }
+
+/* 命令列表：输入 / 时显示在输入框上方 */
+.ait-cmd-menu {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 6px);
+  z-index: 10;
+  padding: 4px;
+  background: var(--ait-surface);
+  border: 1px solid var(--ait-line);
+  border-radius: 10px;
+  box-shadow: 0 4px 14px rgba(0,0,0,.12);
+}
+
+.ait-cmd-menu[hidden] { display: none; }
+
+.ait-cmd-item {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.ait-cmd-item.is-active { background: var(--ait-user-bg); }
+
+.ait-cmd-name {
+  font-family: "SF Mono", Consolas, monospace;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ait-accent);
+}
+
+.ait-cmd-desc,
+.ait-cmd-empty {
+  font-size: 12px;
+  color: var(--ait-muted);
+}
+
+.ait-cmd-empty { padding: 6px 8px; }
 
 .ait-input {
   display: block;

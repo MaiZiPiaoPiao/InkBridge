@@ -5,61 +5,24 @@
 const ADDON_ID    = "inkbridge@maipeng.com";
 const ADDON_REF   = "inkbridge";
 const PREF_KEY    = "extensions.inkbridge.";
-const DEFAULT_API = "http://127.0.0.1:8001";   // 本地 vLLM 服务（OpenAI 兼容接口）
-const LEGACY_API  = "http://127.0.0.1:8000";   // 旧版 FastAPI 后端地址，自动迁移到 DEFAULT_API
-const HTML_NS     = "http://www.w3.org/1999/xhtml";
+// 后端（tools/gateway.py）负责提示词、采样参数、翻译方向、长度控制、查词规则、截图预处理和朗读文本整理；
+// 插件只负责界面：取选中文字 / 截图 / 论文全文，发给后端，渲染返回的事件流
+const DEFAULT_API     = "http://192.168.60.122:8001";   // 翻译服务：/translate /ocr /summarize
+const DEFAULT_TTS_API = "http://192.168.60.122:8002";   // 发音+查词服务：/tts /dict
+const LEGACY_API      = "http://127.0.0.1:8000";        // 旧版 FastAPI 后端地址，自动迁移到 DEFAULT_API
+const HTML_NS         = "http://www.w3.org/1999/xhtml";
 
-// ── 翻译模型（HY-MT1.5-1.8B，由 vllm serve --served-model-name hy-mt 提供）──
-const MODEL_NAME  = "hy-mt";
-// 官方 ZH<=>XX 提示词模板，原文前空一行；中译英时目标语言为「英语」
-const PROMPT_PREFIX    = "将以下文本翻译为中文，注意只需要输出翻译后的结果，不要额外解释：\n\n";
-const PROMPT_PREFIX_EN = "将以下文本翻译为英语，注意只需要输出翻译后的结果，不要额外解释：\n\n";
-// 官方推荐采样参数
-const SAMPLING = { temperature: 0.7, top_p: 0.6, top_k: 20, repetition_penalty: 1.05 };
-// 输出长度与原文成正比：英文约 4 字符/token，译文 token 数一般不超过原文的 1.5 倍
-const MIN_OUTPUT_TOKENS = 64;
-const MAX_OUTPUT_TOKENS = 2048;
-const MAX_INPUT_CHARS    = 4000;   // 需与 vllm serve --max-model-len 4096 匹配，超出部分截断
-const MAX_INPUT_CHARS_ZH = 1500;   // 中文每字约 1 token，译成英文后 token 更多，截断得更早
+// ── 输入框命令：输入 / 弹出列表，Enter 执行 ──
+const COMMANDS = [
+  { name: "summary", desc: "总结当前打开的论文", needsModel: true, run: panel => summarizePaper(panel) },
+  { name: "clear",   desc: "清空面板",           run: panel => panelClear(panel) },
+];
 
-// 英译中：英文约 4 字符/token，译文 token 数一般不超过原文的 1.5 倍；中译英：每个汉字约 1.2 个英文 token
-function outputTokenLimit(text, toEnglish = false) {
-  const estimate = Math.floor(text.length * (toEnglish ? 1.2 : 0.5)) + 32;
-  return Math.max(MIN_OUTPUT_TOKENS, Math.min(MAX_OUTPUT_TOKENS, estimate));
-}
-
-// 翻译方向：汉字数 ≥ 英文单词数时判为中文（中译英）
-function isChinese(text) {
-  const han = (text.match(/[\u4e00-\u9fff]/g) || []).length;
-  const words = (text.match(/[A-Za-z]+/g) || []).length;
-  return han > 0 && han >= words;
-}
-
-// ── 截图翻译（HunyuanOCR-1.5，由 vllm serve --served-model-name hy-ocr 提供）──
-const DEFAULT_OCR_API = "http://127.0.0.1:8002";
-const OCR_MODEL_NAME  = "hy-ocr";
-// 官方 trans_other2zh 任务提示词：先按阅读顺序提取原文（公式为 LaTeX），再输出中文译文
-const OCR_PROMPT = "按照阅读顺序，提取图中文字，公式用latex格式表示，表格用markdown格式表示，再将文字内容翻译为中文。";
-// 官方 trans_other2en 任务：截图是中文时改用它译成英文
-const OCR_PROMPT_EN = "按照阅读顺序，提取图中文字，公式用latex格式表示，表格用markdown格式表示，再将文字内容翻译为英文。";
-const OCR_DETECT_CHARS = 20;   // 识别出这么多个非公式字符后判断截图语言
-// 官方客户端采样参数（贪心解码）
-const OCR_SAMPLING = { temperature: 0, top_p: 1.0, top_k: -1, repetition_penalty: 1.08, skip_special_tokens: true };
-const OCR_MAX_TOKENS = 4096;   // 原文 + 译文；需与 vllm serve --max-model-len 8192 配套
-const OCR_MAX_SIDE   = 2048;   // 截图长边超过该像素时等比缩小，控制图像 token 数
-// 模型输出格式："图中的文字是\n<原文>\n翻译成中文为\n<译文>"（译成英文时标记为 OCR_TRANS_MARKS 中的另一个）
-const OCR_SRC_MARK   = "图中的文字是";
-const OCR_TRANS_MARKS = ["翻译成中文为", "翻译成英文为"];
-
-
-// ── 单词发音（tools/tts_server.py，Kokoro-82M，CPU 运行）──
-const DEFAULT_TTS_API = "http://127.0.0.1:8003";
-const TTS_ACCENTS = [["uk", "英"], ["us", "美"]];   // 按钮顺序与标签
-const TTS_MAX_CHARS = 380;   // 朗读时每句的长度上限，与 tts_server.py 的 MAX_TEXT（400）配套
+const TTS_ACCENTS = [["uk", "英"], ["us", "美"]];   // 发音按钮顺序与标签
 
 // ── 设置（在 Zotero「设置 → 墨桥·InkBridge」中修改，面板不再显示）──
-const ENDPOINT_DEFAULTS = { apiBase: DEFAULT_API, ocrApiBase: DEFAULT_OCR_API, ttsApiBase: DEFAULT_TTS_API };
-const SETTING_KEYS = [...Object.keys(ENDPOINT_DEFAULTS), "dictPath"];
+const ENDPOINT_DEFAULTS = { apiBase: DEFAULT_API, ttsApiBase: DEFAULT_TTS_API };
+const SETTING_KEYS = Object.keys(ENDPOINT_DEFAULTS);
 var settingObservers = [];
 
 // 服务地址：去掉末尾 /，省略协议时补 http://；为空或是旧版 8000 端口时用默认值
@@ -73,9 +36,7 @@ function endpointPref(key) {
 function readSettings() {
   return {
     apiBase:    endpointPref("apiBase"),
-    ocrApiBase: endpointPref("ocrApiBase"),
     ttsApiBase: endpointPref("ttsApiBase"),
-    dictPath:   String(getPref("dictPath", "") || ""),   // ECDICT 词典文件（build_ecdict.py 生成）
   };
 }
 
@@ -234,8 +195,8 @@ async function startup({ id, version, resourceURI, rootURI }, reason) {
   // 7. 已打开的主窗口挂上 F 快捷键（之后打开的窗口在 onMainWindowLoad 中挂）
   for (const win of Zotero.getMainWindows?.() || []) attachKeyHandler(win);
 
-  // 8. 设置页：服务地址与词典在 Zotero「设置 → 墨桥·InkBridge」中配置（插件卸载时 Zotero 自动注销）
-  Zotero.InkBridge = { checkServices, pickDictFile };
+  // 8. 设置页：服务地址在 Zotero「设置 → 墨桥·InkBridge」中配置（插件卸载时 Zotero 自动注销）
+  Zotero.InkBridge = { checkServices };
   watchSettings();
   Zotero.PreferencePanes.register({
     pluginID:    ADDON_ID,
@@ -283,7 +244,6 @@ function shutdown({ id, version, resourceURI, rootURI }, reason) {
   delete Zotero.InkBridge;
   for (const panel of panels.values()) disposePanel(panel);
   panels.clear();
-  closeDict();
   katex = null;
 
   if (chromeHandle) { chromeHandle.destruct(); chromeHandle = null; }
@@ -449,7 +409,7 @@ function h(doc, tag, attrs, children) {
 const MATH_RE = /(\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$[^$\n]+?\$)/g;
 
 // 将 Markdown 文本直接渲染为 DOM 节点（除 KaTeX 生成的 MathML 外不经过 innerHTML）
-// 支持：# 标题、**粗体**、`行内代码`、> 引用、--- 分割线、| 表格、段落
+// 支持：# 标题、**粗体**、`行内代码`、> 引用、--- 分割线、| 表格、- / 1. 列表（可嵌套）、段落
 // opts.math：渲染 LaTeX 公式（仅用于截图翻译，避免普通文本里的 $ 被误判为公式）
 function renderToDOM(raw, doc, opts = {}) {
   const frag = doc.createDocumentFragment();
@@ -459,7 +419,9 @@ function renderToDOM(raw, doc, opts = {}) {
   // 用 KaTeX 渲染为 MathML；公式有误或 KaTeX 不可用时显示 LaTeX 原文
   function appendMath(parent, part) {
     const display = part.startsWith("$$") || part.startsWith("\\[");
-    const tex = (display || part.startsWith("\\(") ? part.slice(2, -2) : part.slice(1, -1)).trim();
+    // KaTeX 不支持 plain TeX 的 \eqno / \leqno 编号，改写为 \tag{…}
+    const tex = (display || part.startsWith("\\(") ? part.slice(2, -2) : part.slice(1, -1)).trim()
+      .replace(/\\l?eqno\s*\(?\s*([^()]*?)\s*\)?\s*$/, (_, n) => `\\tag{${n}}`);
     const span = el("span");
     span.className = display ? "ait-math ait-math-display" : "ait-math";
     span.title = tex;
@@ -482,14 +444,24 @@ function renderToDOM(raw, doc, opts = {}) {
     });
   }
 
-  // 处理 **bold** 和 `code` 行内语法
+  // 处理 ***粗斜体***、**粗体**、*斜体* 和 `code` 行内语法（斜体两侧星号须紧贴文字，避免误判乘号）
   function appendRich(parent, text) {
-    const parts = text.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`)/g);
+    const parts = text.split(/(\*\*\*[^*\n]+\*\*\*|\*\*[^*\n]+\*\*|\*(?![\s*])[^*\n]*?[^\s*]\*|`[^`\n]+`)/g);
     for (const part of parts) {
-      if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+      if (part.startsWith("***") && part.endsWith("***") && part.length > 6) {
+        const strong = el("strong");
+        const em = el("em");
+        em.textContent = part.slice(3, -3);
+        strong.appendChild(em);
+        parent.appendChild(strong);
+      } else if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
         const strong = el("strong");
         strong.textContent = part.slice(2, -2);
         parent.appendChild(strong);
+      } else if (part.startsWith("*") && part.endsWith("*") && part.length > 2) {
+        const em = el("em");
+        em.textContent = part.slice(1, -1);
+        parent.appendChild(em);
       } else if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
         const code = el("code");
         code.textContent = part.slice(1, -1);
@@ -555,6 +527,43 @@ function renderToDOM(raw, doc, opts = {}) {
   let tableLines = [];
   let inTable    = false;
 
+  // 列表：栈中每层为 { indent, type, list, lastLi }；item 是当前列表项及其尚未渲染的文本行。
+  // 文本等列表项结束时整体渲染，跨行的独立公式才能被 MATH_RE 匹配到
+  let listStack = [];
+  let item      = null;
+
+  function flushItem() {
+    if (!item) return;
+    const text = item.lines.join("\n").trim();
+    if (text) appendInline(item.li, text);
+    item.lines = [];
+  }
+
+  function closeLists() {
+    flushItem();
+    item = null;
+    listStack = [];
+  }
+
+  function addListItem(indent, marker, text) {
+    flushItem();   // 先渲染上一项的文本，嵌套列表才会排在它后面
+    const type = /\d/.test(marker) ? "ol" : "ul";
+    while (listStack.length && listStack.at(-1).indent > indent) listStack.pop();
+    let top = listStack.at(-1);
+    if (top && top.indent === indent && top.type !== type) { listStack.pop(); top = listStack.at(-1); }
+    if (!top || indent > top.indent) {
+      const list = el(type);
+      const start = parseInt(marker, 10);
+      if (type === "ol" && start !== 1) list.setAttribute("start", String(start));
+      (top ? top.lastLi : frag).appendChild(list);
+      listStack.push(top = { indent, type, list, lastLi: null });
+    }
+    const li = el("li");
+    top.list.appendChild(li);
+    top.lastLi = li;
+    item = { li, lines: [text] };
+  }
+
   function flushPara() {
     if (!paraLines.length) return;
     const text = paraLines.join("\n").trim();
@@ -575,6 +584,21 @@ function renderToDOM(raw, doc, opts = {}) {
 
   for (const line of lines) {
     const trimmed = line.trim();
+
+    // 列表项：- / * / + 或 1. / 1) 后跟空白，按缩进嵌套
+    const listMatch = line.match(/^([ \t]*)([-*+]|\d{1,3}[.)])[ \t]+(.*)$/);
+    if (listMatch) {
+      if (inTable) flushTable();
+      flushPara();
+      addListItem(listMatch[1].replace(/\t/g, "    ").length, listMatch[2], listMatch[3]);
+      continue;
+    }
+    if (item) {
+      // 空行不结束列表（项与项之间可能空行）；缩进的行是列表项的续行（如独立公式）；顶格的行结束列表
+      if (trimmed === "") continue;
+      if (/^[ \t]/.test(line)) { item.lines.push(trimmed); continue; }
+      closeLists();
+    }
 
     // 表格行：以 | 开头且以 | 结尾
     if (trimmed.startsWith("|") && trimmed.endsWith("|") && trimmed.length > 1) {
@@ -607,6 +631,7 @@ function renderToDOM(raw, doc, opts = {}) {
   }
 
   if (inTable) flushTable();
+  closeLists();
   flushPara();
   return frag;
 }
@@ -620,9 +645,11 @@ function buildUI(body, doc) {
     pending:       false,
     autoTranslate: getPref("autoTranslate", true) !== false,
     mergeSelections: getPref("mergeSelections", false) === true,   // 非自动模式下多次选中是否合并
-    ...readSettings(),   // apiBase / ocrApiBase / ttsApiBase / dictPath
+    ...readSettings(),   // apiBase / ttsApiBase
     segments:      0,    // 非自动模式下输入框中已合并的选中段数
     lastSegment:   "",   // 上一次合并的选中文本，用于忽略重复事件
+    cmdMatches:    [],   // 命令列表中当前显示的命令
+    cmdIndex:      0,    // 命令列表中选中的一项
   };
   const els = {};
   panels.set(uid, { state, els });
@@ -683,17 +710,22 @@ function buildUI(body, doc) {
     h(doc, "div", { text: "在 PDF 中选中英文，或在下方输入" }),
     h(doc, "div", { className: "ait-empty-sub", text: "截图后在输入框 Ctrl+V，可翻译含公式的内容" }),
     h(doc, "div", { className: "ait-empty-sub", text: "关闭「自动」后按 F 翻译，打开「合并」可把多次选中合在一起" }),
+    h(doc, "div", { className: "ait-empty-sub", text: "输入 / 查看命令，如 /summary 总结当前论文" }),
   ]);
   els.messages = h(doc, "div", { className: "ait-messages" }, [els.empty]);
 
   // ── 输入区 ──
   els.textarea = h(doc, "textarea", {
     className:   "ait-input",
-    placeholder: "输入英文，或 Ctrl+V 粘贴截图…  Enter 翻译",
+    placeholder: "输入英文，或 Ctrl+V 粘贴截图，/ 查看命令…  Enter 翻译",
     rows:        "1",
     spellcheck:  "false",
   });
+  // 命令列表：输入框内容是 / 开头的单个词时显示在输入框上方
+  els.cmdMenu = h(doc, "div", { className: "ait-cmd-menu", hidden: "" });
   els.textarea.addEventListener("keydown", e => {
+    if (e.isComposing) return;
+    if (!els.cmdMenu.hidden && cmdMenuKey({ state, els }, e)) { e.preventDefault(); return; }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       submitFromInput({ state, els });
@@ -703,7 +735,10 @@ function buildUI(body, doc) {
     els.textarea.style.height = "auto";
     els.textarea.style.height = Math.min(els.textarea.scrollHeight, 120) + "px";
     if (!els.textarea.value.trim()) { state.segments = 0; state.lastSegment = ""; }
+    updateCmdMenu({ state, els });
   });
+  els.textarea.addEventListener("blur",  () => hideCmdMenu({ state, els }));
+  els.textarea.addEventListener("focus", () => updateCmdMenu({ state, els }));
 
   els.sendBtn = h(doc, "button", {
     className: "ait-send-btn", type: "button",
@@ -714,7 +749,7 @@ function buildUI(body, doc) {
   els.sendBtn.appendChild(sendLabel);
 
   const inputArea = h(doc, "div", { className: "ait-input-area" }, [
-    h(doc, "div", { className: "ait-input-wrap" }, [els.textarea]),
+    h(doc, "div", { className: "ait-input-wrap" }, [els.cmdMenu, els.textarea]),
     els.sendBtn,
   ]);
 
@@ -785,19 +820,19 @@ function scrollTurnToTop(panel) {
   box.scrollTop += turn.getBoundingClientRect().top - box.getBoundingClientRect().top - gap;
 }
 
-function appendUserMsg(panel, text) {
+function appendUserMsg(panel, text, label = "原文") {
   const doc = panel.els.messages.ownerDocument;
   const content = h(doc, "div", { className: "ait-msg-content" });
   content.textContent = text;
   const card = h(doc, "div", { className: "ait-msg ait-msg-user" }, [
-    h(doc, "div", { className: "ait-msg-label", text: "原文" }),
+    h(doc, "div", { className: "ait-msg-label", text: label }),
     content,
   ]);
   startTurn(panel).appendChild(card);
 }
 
 // 结果卡底部的「复制原文 / 复制译文」，读取 view.source / view.translation；完成后再显示
-// 传入 panel 时左侧加「朗读 英 🔊 美 🔊」，朗读卡片中的英文（英译中读原文，中译英读译文）
+// 传入 panel 时左侧加「朗读 英 🔊 美 🔊」，朗读卡片中的英文
 function copyActions(doc, view, panel) {
   const copySrc = h(doc, "button", { className: "ait-mini-btn", type: "button", text: "复制原文",
     onclick: () => copyText(doc, view.source, copySrc) });
@@ -806,8 +841,7 @@ function copyActions(doc, view, panel) {
   if (panel) {
     view.readGroup = h(doc, "span", { className: "ait-read" }, [
       h(doc, "span", { className: "ait-read-label", text: "朗读" }),
-      speakButtons(doc, () => englishText(view), (text, accent, btn) =>
-        playTTS(panel, splitSentences(text), accent, btn)),
+      speakButtons(doc, () => englishText(view), (text, accent, btn) => playTTS(panel, text, accent, btn)),
     ]);
   }
   return h(doc, "div", { className: "ait-card-actions", hidden: "" }, [view.readGroup, copySrc, copyTrans]);
@@ -819,27 +853,10 @@ function showActions(view) {
   if (view.readGroup) view.readGroup.hidden = !englishText(view);
 }
 
-// 卡片中可朗读的英文：原文或译文中不以汉字为主、且含英文单词的那一个
+// 卡片中可朗读的英文：后端判定译成英文（direction = "en"）时是译文，否则是原文
 function englishText(view) {
-  return [view.source, view.translation].find(t => t && !isChinese(t) && /[A-Za-z]{2}/.test(t)) || "";
-}
-
-// 朗读前去掉 LaTeX 公式与 Markdown 符号，按句切分；超长的句子在逗号 / 分号 / 空格处再切
-function splitSentences(text) {
-  const plain = text.replace(MATH_RE, " ").replace(/[*`#>|]/g, " ").replace(/\s+/g, " ").trim();
-  const out = [];
-  for (const sentence of plain.split(/(?<=[.!?])\s+(?=[A-Z0-9"“(])/)) {
-    let rest = sentence.trim();
-    while (rest.length > TTS_MAX_CHARS) {
-      const cut = Math.max(rest.lastIndexOf(", ", TTS_MAX_CHARS), rest.lastIndexOf("; ", TTS_MAX_CHARS),
-                           rest.lastIndexOf(" ", TTS_MAX_CHARS));
-      const at = cut > 0 ? cut + 1 : TTS_MAX_CHARS;
-      out.push(rest.slice(0, at).trim());
-      rest = rest.slice(at).trim();
-    }
-    if (/[A-Za-z]/.test(rest)) out.push(rest);
-  }
-  return out;
+  const text = view.direction === "en" ? view.translation : view.source;
+  return text && /[A-Za-z]{2}/.test(text) ? text : "";
 }
 
 // 「英 🔊」「美 🔊」发音按钮
@@ -851,23 +868,23 @@ function speakButtons(doc, text, speak) {
   }));
 }
 
-// 依次合成并播放 segments（单词发音时只有一段）；播放当前句时预取下一句。
+// 合成并播放 text（去公式、去 Markdown、长文本分段都由后端完成）。
 // 同一面板只保留最后一次点击：再次点击正在播放的按钮 = 停止
-function playTTS(panel, segments, accent, btn) {
+function playTTS(panel, text, accent, btn) {
   if (panel.state.audioBtn === btn) { stopAudio(panel); return; }
   stopAudio(panel);
-  if (!segments.length) return;
+  if (!text) return;
   const win = panel.els.messages.ownerDocument.defaultView;
   const seq = panel.state.ttsSeq = (panel.state.ttsSeq || 0) + 1;
   panel.state.audioBtn = btn;
   btn.classList.add("is-playing");
   const alive = () => seq === panel.state.ttsSeq && panel.state.audioBtn === btn;
 
-  const fetchSegment = text => new Promise((resolve, reject) => {
+  const fetchAudio = () => new Promise((resolve, reject) => {
     const xhr = newXHR();
     openRequest(xhr, "GET", `${panel.state.ttsApiBase}/tts?text=${encodeURIComponent(text)}&accent=${accent}`);
     xhr.responseType = "blob";
-    xhr.timeout = 30000;
+    xhr.timeout = 60000;
     xhr.onload = () => (xhr.status === 200 ? resolve(xhr.response) : reject(new Error("tts")));
     xhr.onerror = xhr.ontimeout = () => reject(new Error("tts"));
     xhr.send();
@@ -875,16 +892,10 @@ function playTTS(panel, segments, accent, btn) {
 
   (async () => {
     try {
-      let next = fetchSegment(segments[0]);
-      for (let i = 0; i < segments.length; i++) {
-        const blob = await next;
-        if (!alive()) return;
-        next = i + 1 < segments.length ? fetchSegment(segments[i + 1]) : null;
-        next?.catch(() => {});   // 失败留到下一轮 await 时处理
-        await playBlob(panel, win, blob);
-        if (!alive()) return;
-      }
-      stopAudio(panel);
+      const blob = await fetchAudio();
+      if (!alive()) return;
+      await playBlob(panel, win, blob);
+      if (alive()) stopAudio(panel);
     } catch (e) {
       if (!alive()) return;
       stopAudio(panel);
@@ -915,86 +926,60 @@ function stopAudio(panel) {
   try { audio?.pause(); } catch (_) {}
 }
 
-// 词典卡片的一个词条：单词 + 音标 + 标签，按词性分行的全部释义，词形变化
-function dictEntryNodes(doc, entry, isLemma, speak) {
-  const nodes = [];
-  const badges = entry.tag.split(/\s+/).filter(t => DICT_TAGS[t]).map(t => DICT_TAGS[t]);
-  if (entry.collins) badges.push("★".repeat(entry.collins));
-  if (entry.oxford) badges.push("牛津3000");
-  nodes.push(h(doc, "div", { className: "ait-dict-head" }, [
-    isLemma ? h(doc, "span", { className: "ait-dict-lemma-tag", text: "原形" }) : null,
-    h(doc, "span", { className: isLemma ? "ait-dict-word is-lemma" : "ait-dict-word", text: entry.word }),
+// 词典卡片的一个词条（后端已整理好）：单词 + 音标 + 标签，按词性分行的释义，词形变化
+function dictEntryNodes(doc, entry, speak) {
+  const nodes = [h(doc, "div", { className: "ait-dict-head" }, [
+    entry.is_lemma ? h(doc, "span", { className: "ait-dict-lemma-tag", text: "原形" }) : null,
+    h(doc, "span", { className: entry.is_lemma ? "ait-dict-word is-lemma" : "ait-dict-word", text: entry.word }),
     entry.phonetic ? h(doc, "span", { className: "ait-dict-phonetic", text: `/${entry.phonetic}/` }) : null,
     speakButtons(doc, entry.word, speak),
-    ...badges.map(b => h(doc, "span", { className: "ait-dict-badge", text: b })),
-  ]));
-  // 每行一个义项，行首的 "n." "vt." "[计]" 等作为词性/领域标签
-  for (const line of entry.translation.split("\n").map(l => l.trim()).filter(Boolean)) {
-    const m = line.match(/^((?:[a-z]+\.)+|\[[^\]]+\])\s*(.*)$/);
-    nodes.push(h(doc, "div", { className: "ait-dict-sense" }, m
-      ? [h(doc, "span", { className: "ait-dict-pos", text: m[1] }), h(doc, "span", { text: m[2] })]
-      : [h(doc, "span", { text: line })]));
+    ...entry.badges.map(b => h(doc, "span", { className: "ait-dict-badge", text: b })),
+  ])];
+  for (const sense of entry.senses) {
+    nodes.push(h(doc, "div", { className: "ait-dict-sense" }, sense.pos
+      ? [h(doc, "span", { className: "ait-dict-pos", text: sense.pos }), h(doc, "span", { text: sense.text })]
+      : [h(doc, "span", { text: sense.text })]));
   }
-  const { forms } = parseExchange(entry.exchange);
-  if (forms.length && !isLemma) {
+  if (entry.forms.length) {
     nodes.push(h(doc, "div", { className: "ait-dict-forms" },
-      forms.flatMap((f, i) => [i ? " · " : null, f.name + " ", h(doc, "b", { text: f.value })])));
+      entry.forms.flatMap((f, i) => [i ? " · " : null, f.name + " ", h(doc, "b", { text: f.value })])));
   }
   return nodes;
 }
 
-// 查词结果卡：词条 + 原形词条（如有）+ 复制按钮
-function appendDictMsg(panel, { entry, lemma }) {
-  const doc = panel.els.messages.ownerDocument;
-  const speak = (text, accent, btn) => playTTS(panel, [text], accent, btn);
-  const text = [entry, lemma].filter(e => e?.translation)
-    .map(e => (e === lemma ? `原形 ${e.word}\n` : "") + e.translation).join("\n\n");
-  const view = { source: entry.word, translation: text };
-  const content = h(doc, "div", { className: "ait-msg-content ait-dict" }, [
-    ...(entry.translation || entry.phonetic ? dictEntryNodes(doc, entry, false, speak) : []),
-    ...(lemma?.translation ? [h(doc, "div", { className: "ait-dict-lemma" }, dictEntryNodes(doc, lemma, true, speak))] : []),
-  ]);
-  const actions = copyActions(doc, view);
-  actions.hidden = false;
-  const card = h(doc, "div", { className: "ait-msg ait-msg-ai" }, [
-    h(doc, "div", { className: "ait-msg-header" }, [
-      h(doc, "span", { className: "ait-avatar", text: "词" }),
-      h(doc, "span", { className: "ait-msg-label", text: "词典" }),
+// 汉英查词的一个英文候选：单词、音标、标签，下方是包含查询词的那条释义，查询词高亮
+function zhCandidateNode(doc, term, c, speak) {
+  return h(doc, "div", { className: "ait-zh-cand" }, [
+    h(doc, "div", { className: "ait-dict-head" }, [
+      h(doc, "span", { className: "ait-zh-word", text: c.word }),
+      c.phonetic ? h(doc, "span", { className: "ait-dict-phonetic", text: `/${c.phonetic}/` }) : null,
+      speakButtons(doc, c.word, speak),
+      ...c.badges.map(b => h(doc, "span", { className: "ait-dict-badge", text: b })),
     ]),
-    content,
-    actions,
+    h(doc, "div", { className: "ait-zh-sense" }, c.sense.split(term).flatMap((part, i) =>
+      [i ? h(doc, "mark", { text: term }) : null, part])),
   ]);
-  (panel.els.turn || startTurn(panel)).appendChild(card);
-  scrollTurnToTop(panel);
 }
 
-// 汉英查词结果卡：每个英文候选一行（单词、音标、标签），下方是包含查询词的那条释义，查询词高亮
-function appendZhDictMsg(panel, { term, candidates }) {
+// 查词结果卡（后端 /dict 的结果）：英文词 = 词条 + 原形词条；中文词 = 英文候选列表
+function appendDictMsg(panel, hit) {
   const doc = panel.els.messages.ownerDocument;
-  const view = { source: term, translation: candidates.map(c => c.word).join(", ") };
-  const rows = candidates.map(c => {
-    const badges = c.tag.split(/\s+/).filter(t => DICT_TAGS[t]).map(t => DICT_TAGS[t]);
-    if (c.collins) badges.push("★".repeat(c.collins));
-    const line = c.translation.split("\n").find(l => l.includes(term)) || "";
-    return h(doc, "div", { className: "ait-zh-cand" }, [
-      h(doc, "div", { className: "ait-dict-head" }, [
-        h(doc, "span", { className: "ait-zh-word", text: c.word }),
-        c.phonetic ? h(doc, "span", { className: "ait-dict-phonetic", text: `/${c.phonetic}/` }) : null,
-        speakButtons(doc, c.word, (text, accent, btn) => playTTS(panel, [text], accent, btn)),
-        ...badges.map(b => h(doc, "span", { className: "ait-dict-badge", text: b })),
-      ]),
-      h(doc, "div", { className: "ait-zh-sense" }, line.split(term).flatMap((part, i) =>
-        [i ? h(doc, "mark", { text: term }) : null, part])),
-    ]);
-  });
+  const speak = (text, accent, btn) => playTTS(panel, text, accent, btn);
+  const zh = hit.kind === "zh";
+  const view = { source: zh ? hit.term : hit.word, translation: hit.copy };
+  const nodes = zh
+    ? hit.candidates.map(c => zhCandidateNode(doc, hit.term, c, speak))
+    : hit.entries.flatMap(e => e.is_lemma
+      ? [h(doc, "div", { className: "ait-dict-lemma" }, dictEntryNodes(doc, e, speak))]
+      : dictEntryNodes(doc, e, speak));
   const actions = copyActions(doc, view);
   actions.hidden = false;
   const card = h(doc, "div", { className: "ait-msg ait-msg-ai" }, [
     h(doc, "div", { className: "ait-msg-header" }, [
       h(doc, "span", { className: "ait-avatar", text: "词" }),
-      h(doc, "span", { className: "ait-msg-label", text: "汉英词典" }),
+      h(doc, "span", { className: "ait-msg-label", text: zh ? "汉英词典" : "词典" }),
     ]),
-    h(doc, "div", { className: "ait-msg-content ait-dict" }, rows),
+    h(doc, "div", { className: "ait-msg-content ait-dict" }, nodes),
     actions,
   ]);
   (panel.els.turn || startTurn(panel)).appendChild(card);
@@ -1004,16 +989,14 @@ function appendZhDictMsg(panel, { term, candidates }) {
 // 文本翻译结果卡：译文 + 复制按钮
 function appendAiMsg(panel, source, label = "译文") {
   const doc = panel.els.messages.ownerDocument;
-  const view = { source, translation: "" };
+  const view = { source, translation: "", direction: "zh" };
   view.content = h(doc, "div", { className: "ait-msg-content ait-streaming" });
-  const cursor = doc.createElementNS(HTML_NS, "span");
-  cursor.className = "ait-cursor";
-  view.content.appendChild(cursor);
+  view.content.appendChild(cursorNode(doc));
   view.actions = copyActions(doc, view, panel);
   const card = h(doc, "div", { className: "ait-msg ait-msg-ai" }, [
     h(doc, "div", { className: "ait-msg-header" }, [
       h(doc, "span", { className: "ait-avatar", text: "AI" }),
-      h(doc, "span", { className: "ait-msg-label", text: label }),
+      view.label = h(doc, "span", { className: "ait-msg-label", text: label }),
     ]),
     view.content,
     view.actions,
@@ -1021,6 +1004,20 @@ function appendAiMsg(panel, source, label = "译文") {
   (panel.els.turn || startTurn(panel)).appendChild(card);
   scrollTurnToTop(panel);
   return view;
+}
+
+// 流式输出末尾的闪烁光标
+function cursorNode(doc) {
+  const cur = doc.createElementNS(HTML_NS, "span");
+  cur.className = "ait-cursor";
+  return cur;
+}
+
+// Markdown 渲染结果；streaming 时末尾加光标
+function renderText(text, doc, streaming, opts) {
+  const frag = renderToDOM(text, doc, opts);
+  if (streaming) frag.appendChild(cursorNode(doc));
+  return frag;
 }
 
 // ── 面板状态 ──────────────────────────────────────────────────────────────────
@@ -1053,15 +1050,100 @@ function panelClear(panel) {
 function submitFromInput(panel) {
   const text = panel.els.textarea?.value?.trim();
   if (!text) return;
-  panel.els.textarea.value = "";
-  panel.els.textarea.style.height = "";
-  panel.state.segments = 0;
-  panel.state.lastSegment = "";
+  // 「/ + 单个词」按命令处理；其他以 / 开头的文本（如路径）照常翻译
+  const m = text.match(/^\/([A-Za-z]+)$/);
+  if (m) {
+    const cmd = COMMANDS.find(c => c.name === m[1].toLowerCase());
+    if (cmd) runCommand(panel, cmd);
+    else setStatus(panel, `未知命令 ${text}，输入 / 查看可用命令`, false);
+    return;
+  }
+  clearInput(panel);
   sendMessage(panel, text);
 }
 
+function clearInput(panel) {
+  const ta = panel.els.textarea;
+  if (ta) { ta.value = ""; ta.style.height = ""; }
+  panel.state.segments = 0;
+  panel.state.lastSegment = "";
+  hideCmdMenu(panel);
+}
+
+// ── 输入框命令（输入 / 弹出列表）────────────────────────────────────────────
+
+function runCommand(panel, cmd) {
+  // 需要模型的命令在有任务进行时不执行，保留输入，完成后再按 Enter 即可
+  if (cmd.needsModel && panel.state.pending) {
+    hideCmdMenu(panel);
+    return;
+  }
+  clearInput(panel);
+  cmd.run(panel);
+}
+
+// 输入框内容为「/ + 单个词」时返回匹配的命令（可能为空数组），否则返回 null（不显示列表）
+function matchCommands(value) {
+  const m = value.match(/^\/(\S*)$/);
+  if (!m) return null;
+  const q = m[1].toLowerCase();
+  return COMMANDS.filter(c => c.name.startsWith(q));
+}
+
+function updateCmdMenu(panel) {
+  const { state, els } = panel;
+  const matches = matchCommands(els.textarea.value);
+  if (!matches) { hideCmdMenu(panel); return; }
+  const doc = els.textarea.ownerDocument;
+  state.cmdMatches = matches;
+  state.cmdIndex = 0;
+  els.cmdMenu.replaceChildren(...(matches.length ? matches.map((cmd, i) => {
+    const row = h(doc, "div", { className: "ait-cmd-item" + (i === 0 ? " is-active" : "") }, [
+      h(doc, "span", { className: "ait-cmd-name", text: "/" + cmd.name }),
+      h(doc, "span", { className: "ait-cmd-desc", text: cmd.desc }),
+    ]);
+    // 用 mousedown 并阻止默认行为：输入框不会先失焦把列表收起
+    row.addEventListener("mousedown", e => { e.preventDefault(); runCommand(panel, cmd); });
+    row.addEventListener("mouseenter", () => setCmdIndex(panel, i));
+    return row;
+  }) : [h(doc, "div", { className: "ait-cmd-empty", text: "没有匹配的命令" })]));
+  els.cmdMenu.hidden = false;
+}
+
+function setCmdIndex(panel, index) {
+  panel.state.cmdIndex = index;
+  Array.from(panel.els.cmdMenu.children).forEach((row, i) => row.classList.toggle("is-active", i === index));
+}
+
+function hideCmdMenu(panel) {
+  if (panel.els.cmdMenu) panel.els.cmdMenu.hidden = true;
+  panel.state.cmdMatches = [];
+  panel.state.cmdIndex = 0;
+}
+
+// 命令列表显示时的按键：↑↓ 选择，Tab 补全，Enter 执行，Esc 关闭；返回 true 表示已处理
+function cmdMenuKey(panel, e) {
+  const { state, els } = panel;
+  const n = state.cmdMatches.length;
+  if (e.key === "Escape") { hideCmdMenu(panel); return true; }
+  if (!n) return false;   // 没有匹配的命令：Enter 照常提交，会提示未知命令
+  if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+    setCmdIndex(panel, (state.cmdIndex + (e.key === "ArrowDown" ? 1 : n - 1)) % n);
+    return true;
+  }
+  const cmd = state.cmdMatches[state.cmdIndex];
+  if (e.key === "Tab" && !e.shiftKey) {
+    els.textarea.value = "/" + cmd.name;
+    updateCmdMenu(panel);
+    return true;
+  }
+  if (e.key === "Enter" && !e.shiftKey) { runCommand(panel, cmd); return true; }
+  return false;
+}
+
 async function sendMessage(panel, userText) {
-  if (!userText.trim() || panel.state.pending) return;
+  const text = userText.trim();
+  if (!text || panel.state.pending) return;
   panel.state.pending = true;
 
   const doc = panel.els.messages?.ownerDocument;
@@ -1069,16 +1151,11 @@ async function sendMessage(panel, userText) {
 
   appendUserMsg(panel, userText);
 
-  // 汉字为主判为中译英，否则英译中
-  const toEnglish = isChinese(userText);
-
-  // 单词 / 短语：先查离线词典（中文词查英文候选，英文词查全部词义）；查不到或未配置词典时交给翻译模型
+  // 先查词：是否属于单词 / 短语 / 中文词、查英文还是中文，都由后端判断；查不到或服务不可用时交给翻译
   try {
-    const hit = toEnglish
-      ? await lookupZh(panel.state.dictPath, userText)
-      : await lookupDict(panel.state.dictPath, userText);
-    if (hit) {
-      (toEnglish ? appendZhDictMsg : appendDictMsg)(panel, hit);
+    const hit = await requestJSON("GET", `${panel.state.ttsApiBase}/dict?q=${encodeURIComponent(text)}`, null, 5000);
+    if (hit?.kind === "en" || hit?.kind === "zh") {
+      appendDictMsg(panel, hit);
       setStatus(panel, "查词完成", false);
       panel.state.pending = false;
       return;
@@ -1087,39 +1164,26 @@ async function sendMessage(panel, userText) {
     Zotero.debug(`[InkBridge] 查词失败: ${e}`);
   }
 
-  // 追加 AI 回复卡（带光标）
-  const view = appendAiMsg(panel, userText.trim(), toEnglish ? "译文（英）" : "译文");
+  const view = appendAiMsg(panel, text);
   setStatus(panel, "翻译中…", true);
 
-  let aiText = "";
-
   try {
-    const source = userText.trim().slice(0, toEnglish ? MAX_INPUT_CHARS_ZH : MAX_INPUT_CHARS);
-    const url  = panel.state.apiBase + "/v1/chat/completions";
-    const body = JSON.stringify({
-      model:      MODEL_NAME,
-      messages:   [{ role: "user", content: (toEnglish ? PROMPT_PREFIX_EN : PROMPT_PREFIX) + source }],
-      max_tokens: outputTokenLimit(source, toEnglish),
-      stream:     true,
-      ...SAMPLING,
+    // 不跟随滚动：本轮已对齐到顶部，译文在下方增长
+    const done = await streamTask(`${panel.state.apiBase}/translate`, { text }, (ev, fields) => {
+      if (ev.type === "start") {
+        view.direction = ev.direction;
+        if (ev.direction === "en") view.label.textContent = "译文（英）";
+      } else if (ev.type === "status") {
+        setStatus(panel, ev.text, true);
+      } else if (ev.field === "text") {
+        view.content.replaceChildren(renderText(fields.text, doc, true));
+      }
     });
-
-    const finishReason = await xhrSSE(url, body, chunk => {
-      aiText = (aiText + chunk).replace(/^\s+/, "");
-      // 不跟随滚动：本轮已对齐到顶部，译文在下方增长
-      const frag = renderToDOM(aiText, doc);
-      const cur = doc.createElementNS(HTML_NS, "span");
-      cur.className = "ait-cursor";
-      frag.appendChild(cur);
-      view.content.replaceChildren(frag);
-    });
-
-    view.content.replaceChildren(renderToDOM(aiText, doc));
+    view.translation = done.fields.text || "";
+    view.content.replaceChildren(renderText(view.translation, doc, false));
     view.content.className = "ait-msg-content";
-    view.translation = aiText;
     showActions(view);
-
-    setStatus(panel, finishReason === "length" ? "完成（已达长度上限）" : "完成", false);
+    setStatus(panel, done.status || "完成", false);
   } catch (err) {
     Zotero.debug(`[InkBridge] sendMessage 失败: ${err?.stack || err?.message || err}`);
     view.content.className = "ait-msg-content ait-error";
@@ -1128,126 +1192,6 @@ async function sendMessage(panel, userText) {
   }
 
   panel.state.pending = false;
-}
-
-// ── 查词（ECDICT 离线词典，由 tools/build_ecdict.py 生成）────────────────────
-
-const DICT_FORMAT = "ai-paper-ecdict-2";   // build_ecdict.py 写入 meta 表的格式标识（2：含中文反查索引）
-// 单词或不超过 4 个词的短语（如 take off）才查词典，其余交给翻译模型
-const LOOKUP_RE = /^[A-Za-z]+(?:['-][A-Za-z]+)*(?: [A-Za-z]+(?:['-][A-Za-z]+)*){0,3}$/;
-const DICT_TAGS  = { zk: "中考", gk: "高考", cet4: "四级", cet6: "六级", ky: "考研", toefl: "托福", ielts: "雅思", gre: "GRE" };
-// 用 Map 保证显示顺序（普通对象会把数字键 "3" 排到最前）
-const DICT_FORMS = new Map([["s", "复数"], ["p", "过去式"], ["d", "过去分词"], ["i", "现在分词"],
-                            ["3", "三单"], ["r", "比较级"], ["t", "最高级"]]);
-// 按小写匹配；大小写完全一致的词条优先，其次是全小写词条（如 US → us）
-const DICT_SQL = "SELECT word, phonetic, translation, collins, oxford, tag, exchange FROM ecdict " +
-                 "WHERE sw = :sw ORDER BY (word = :w) DESC, (word = :sw) DESC LIMIT 1";
-
-// 中文词反查：1–8 个汉字，按 zh_index 的排序分取前 8 个英文候选
-const ZH_LOOKUP_RE = /^[\u4e00-\u9fff]{1,8}$/;
-const ZH_SQL = "SELECT z.word, e.phonetic, e.translation, e.collins, e.oxford, e.tag FROM zh_index z " +
-               "JOIN ecdict e ON e.sw = z.word AND e.word = z.word WHERE z.term = :t ORDER BY z.score LIMIT 8";
-
-// 当前词典连接。打开失败时清空 promise，下次查询会重试（例如词典文件稍后才生成）。
-// oldFormat：选中的是旧版脚本生成的词典，需要重新运行 build_ecdict.py
-var dict = { path: "", promise: null, oldFormat: false };
-
-function openDict(path) {
-  if (!path) return Promise.resolve(null);
-  if (dict.path === path && dict.promise) return dict.promise;
-  const previous = dict.promise;
-  const promise = (async () => {
-    try { await (await previous)?.close(); } catch (_) {}
-    try {
-      const { Sqlite } = ChromeUtils.importESModule("resource://gre/modules/Sqlite.sys.mjs");
-      const conn = await Sqlite.openConnection({ path, readOnly: true });
-      const rows = await conn.execute("SELECT value FROM meta WHERE key = 'format'");
-      const format = rows[0]?.getResultByName("value") || "";
-      if (format === DICT_FORMAT) return conn;
-      if (dict.promise === promise) dict.oldFormat = format.startsWith("ai-paper-ecdict-");
-      await conn.close();
-    } catch (e) {
-      Zotero.debug(`[InkBridge] 词典打开失败: ${e}`);
-    }
-    if (dict.promise === promise) dict.promise = null;
-    return null;
-  })();
-  dict = { path, promise, oldFormat: false };
-  return promise;
-}
-
-function closeDict() {
-  const { promise } = dict;
-  dict = { path: "", promise: null, oldFormat: false };
-  promise?.then(conn => conn?.close()).catch(() => {});
-}
-
-async function findEntry(conn, word) {
-  const rows = await conn.executeCached(DICT_SQL, { w: word, sw: word.toLowerCase() });
-  if (!rows.length) return null;
-  const get = key => rows[0].getResultByName(key);
-  return {
-    word:        get("word"),
-    phonetic:    get("phonetic") || "",
-    translation: get("translation") || "",
-    collins:     get("collins") || 0,
-    oxford:      get("oxford") || 0,
-    tag:         get("tag") || "",
-    exchange:    get("exchange") || "",
-  };
-}
-
-// exchange 形如 "s:models/p:modelled/d:modelled/0:propose"：0 为原形，其余为词形变化。
-// 按 DICT_FORMS 的顺序排列；同一个词形对应多个类型时合并标签，如 "过去式/过去分词 modelled"
-function parseExchange(exchange) {
-  let lemma = "";
-  const byType = {};
-  for (const item of exchange.split("/")) {
-    const [type, value] = item.split(":");
-    if (!value) continue;
-    if (type === "0") lemma = value;
-    else if (DICT_FORMS.has(type)) byType[type] = value;
-  }
-  const forms = new Map();
-  for (const [type, name] of DICT_FORMS) {
-    const value = byType[type];
-    if (value) forms.set(value, [...(forms.get(value) || []), name]);
-  }
-  return { lemma, forms: [...forms].map(([value, names]) => ({ name: names.join("/"), value })) };
-}
-
-// 选中的是单词或短语且词典中有释义时返回 { entry, lemma }，否则返回 null（交给翻译模型）
-async function lookupDict(path, text) {
-  const word = text.replace(/[’‘]/g, "'").replace(/^[^A-Za-z]+|[^A-Za-z]+$/g, "").replace(/\s+/g, " ");
-  if (!LOOKUP_RE.test(word)) return null;
-  const conn = await openDict(path);
-  if (!conn) return null;
-  const entry = await findEntry(conn, word);
-  if (!entry) return null;
-  // 屈折形式（如 proposed）附上原形（propose）的释义
-  const lemmaWord = parseExchange(entry.exchange).lemma;
-  const lemma = lemmaWord && lemmaWord.toLowerCase() !== entry.word.toLowerCase()
-    ? await findEntry(conn, lemmaWord) : null;
-  if (!entry.translation && !lemma?.translation) return null;
-  return { entry, lemma };
-}
-
-// 选中 / 输入的是中文词时返回 { term, candidates }，否则返回 null（交给翻译模型中译英）
-async function lookupZh(path, text) {
-  const term = text.replace(/[\s\p{P}]/gu, "");
-  if (!ZH_LOOKUP_RE.test(term)) return null;
-  const conn = await openDict(path);
-  if (!conn) return null;
-  const rows = await conn.executeCached(ZH_SQL, { t: term });
-  if (!rows.length) return null;
-  const candidates = rows.map(r => {
-    const get = key => r.getResultByName(key);
-    return {
-      word: get("word"), phonetic: get("phonetic") || "", translation: get("translation") || "",
-      collins: get("collins") || 0, oxford: get("oxford") || 0, tag: get("tag") || "",
-    };
-  });
-  return { term, candidates };
 }
 
 // ── 截图翻译 ──────────────────────────────────────────────────────────────────
@@ -1261,56 +1205,14 @@ function imageFromTransfer(dt) {
   return Array.from(dt.files || []).find(f => f.type.startsWith("image/")) || null;
 }
 
-// 读入图片并统一转为 PNG data URL：透明背景填白，长边超过 OCR_MAX_SIDE 时等比缩小
-async function prepareImage(win, file) {
-  const src = await new Promise((resolve, reject) => {
+// 读入图片为 data URL（转 PNG、透明背景填白、按长边缩小都在后端完成）
+function readImage(win, file) {
+  return new Promise((resolve, reject) => {
     const reader = new win.FileReader();
     reader.onload  = () => resolve(reader.result);
     reader.onerror = () => reject(new Error("读取图片失败"));
     reader.readAsDataURL(file);
   });
-  const img = new win.Image();
-  img.src = src;
-  await img.decode();
-  const scale = Math.min(1, OCR_MAX_SIDE / Math.max(img.naturalWidth, img.naturalHeight));
-  const w = Math.max(1, Math.round(img.naturalWidth * scale));
-  const hgt = Math.max(1, Math.round(img.naturalHeight * scale));
-  const canvas = win.document.createElementNS(HTML_NS, "canvas");
-  canvas.width = w;
-  canvas.height = hgt;
-  const ctx = canvas.getContext("2d");
-  ctx.fillStyle = "#fff";
-  ctx.fillRect(0, 0, w, hgt);
-  ctx.drawImage(img, 0, 0, w, hgt);
-  return canvas.toDataURL("image/png");
-}
-
-// 拆分模型输出 "图中的文字是\n<原文>\n翻译成中文为\n<译文>"
-// 流式输出时，末尾尚未收完整的标记前缀会被暂时隐藏
-function splitOcrOutput(raw) {
-  let text = raw.replace(/```[a-z]*\n?/gi, "");   // 去掉模型偶尔输出的代码围栏
-  const lead = text.trimStart();
-  if (OCR_SRC_MARK.startsWith(lead)) return { source: "", translation: "", hasTranslation: false };
-  if (lead.startsWith(OCR_SRC_MARK)) text = lead.slice(OCR_SRC_MARK.length).replace(/^[：:]/, "");
-
-  let i = -1, mark = "";
-  for (const m of OCR_TRANS_MARKS) {
-    const j = text.indexOf(m);
-    if (j >= 0 && (i < 0 || j < i)) { i = j; mark = m; }
-  }
-  if (i < 0) {
-    const hide = Math.max(0, ...OCR_TRANS_MARKS.map(m => {
-      for (let k = m.length - 1; k > 0; k--) if (text.endsWith(m.slice(0, k))) return k;
-      return 0;
-    }));
-    if (hide) text = text.slice(0, -hide);
-    return { source: text.trim(), translation: "", hasTranslation: false };
-  }
-  return {
-    source:         text.slice(0, i).trim(),
-    translation:    text.slice(i + mark.length).replace(/^[：:]/, "").trim(),
-    hasTranslation: true,
-  };
 }
 
 function copyText(doc, text, btn) {
@@ -1335,7 +1237,7 @@ function appendUserImage(panel, dataURL) {
 // 截图翻译结果卡：可折叠的识别原文 + 译文 + 复制按钮
 function appendOcrMsg(panel) {
   const doc = panel.els.messages.ownerDocument;
-  const view = { source: "", translation: "" };
+  const view = { source: "", translation: "", direction: "zh" };
   view.sourceBody = h(doc, "div", { className: "ait-ocr-source-body" });
   view.details = h(doc, "details", { className: "ait-ocr-source", open: "" }, [
     h(doc, "summary", { text: "识别原文" }),
@@ -1383,68 +1285,141 @@ async function sendImage(panel, file) {
 
   let view = null;
   try {
-    const dataURL = await prepareImage(doc.defaultView, file);
+    const dataURL = await readImage(doc.defaultView, file);
     appendUserImage(panel, dataURL);
     view = appendOcrMsg(panel);
     setStatus(panel, "识别中…", true);
 
-    const url  = panel.state.ocrApiBase + "/v1/chat/completions";
-    const body = prompt => JSON.stringify({
-      model:    OCR_MODEL_NAME,
-      messages: [
-        { role: "system", content: "" },
-        { role: "user", content: [
-          { type: "image_url", image_url: { url: dataURL } },
-          { type: "text", text: prompt },
-        ] },
-      ],
-      max_tokens: OCR_MAX_TOKENS,
-      stream:     true,
-      ...OCR_SAMPLING,
-    });
-
-    // 先按译成中文识别；识别出足够原文后判断一次语言，是中文就中止并改用 trans_other2en 重新请求
-    let raw = "", checked = false;
-    const onChunk = chunk => {
-      raw += chunk;
-      const parts = splitOcrOutput(raw);
-      if (!checked) {
-        const text = parts.source.replace(MATH_RE, " ");   // 公式里的 \mathbf 等不参与语言判断
-        if (text.replace(/\s/g, "").length >= OCR_DETECT_CHARS || parts.hasTranslation) {
-          checked = true;
-          if (isChinese(text)) return "stop";
-        }
+    // 后端先识别原文（公式为 LaTeX，表格为 Markdown），再按文本翻译的规则翻译
+    const parts = { source: "", translation: "", hasTranslation: false };
+    const done = await streamTask(`${panel.state.apiBase}/ocr`, { image: dataURL }, (ev, fields) => {
+      if (ev.type === "status") { setStatus(panel, ev.text, true); return; }
+      if (ev.type === "phase") {
+        parts.hasTranslation = true;
+        view.direction = ev.direction;
+        if (ev.direction === "en") view.label.textContent = "截图翻译（英）";
       }
-      if (parts.hasTranslation) setStatus(panel, "翻译中…", true);
+      parts.source = fields.source || "";
+      parts.translation = fields.translation || "";
       renderOcr(view, doc, parts, true);
-    };
-    let finishReason = await xhrSSE(url, body(OCR_PROMPT), onChunk);
-    if (finishReason === "stopped") {
-      raw = "";
-      view.label.textContent = "截图翻译（英）";
-      view.details.open = true;
-      view.collapsed = false;
-      renderOcr(view, doc, { source: "", translation: "", hasTranslation: false }, true);
-      setStatus(panel, "检测到中文，改为译成英文…", true);
-      finishReason = await xhrSSE(url, body(OCR_PROMPT_EN), onChunk);
-    }
+    });
+    parts.source = done.fields.source || "";
+    parts.translation = done.fields.translation || "";
 
-    const parts = splitOcrOutput(raw);
     renderOcr(view, doc, parts, false);
     view.content.className = "ait-msg-content";
     showActions(view);
-    if (!parts.hasTranslation) view.details.open = true;   // 没有译文时展开原文
-
-    setStatus(panel,
-      finishReason === "length" ? "完成（已达长度上限）"
-        : parts.hasTranslation ? "完成" : "完成（模型未给出译文）",
-      false);
+    if (!parts.translation) view.details.open = true;   // 没有译文时展开原文
+    setStatus(panel, done.status || "完成", false);
   } catch (err) {
     Zotero.debug(`[InkBridge] sendImage 失败: ${err?.stack || err?.message || err}`);
     if (!view) { startTurn(panel); view = appendOcrMsg(panel); }   // 读图失败时单独成一轮
     view.details.hidden = true;
     view.content.className = "ait-msg-content ait-error";
     view.trans.textContent = "失败：" + (err?.message || "未知错误");
+    setStatus(panel, "失败", false);
+  }
+
+  panel.state.pending = false;
+}
+
+// ── 论文总结（/summary）──────────────────────────────────────────────────────
+
+// 当前论文的 PDF 附件：优先取当前阅读器标签页打开的文件，在文库视图中取选中条目的 PDF
+async function currentPdf(panel) {
+  const win = panel.els.messages.ownerDocument.defaultView;
+  let item = null;
+  try {
+    const reader = Zotero.Reader.getByTabID(win.Zotero_Tabs.selectedID);
+    if (reader) item = Zotero.Items.get(reader.itemID) || null;   // 找不到时返回 false
+  } catch (_) {}
+  if (!item) {
+    try { item = win.ZoteroPane?.getSelectedItems()?.[0] || null; } catch (_) {}
+  }
+  if (item?.isRegularItem()) item = await item.getBestAttachment();
+  return item && item.isPDFAttachment() ? item : null;
+}
+
+function paperTitle(pdf) {
+  return pdf.parentItem?.getField("title") || pdf.getField("title") || "当前论文";
+}
+
+// 用 Zotero 内置的 PDF 解析提取全文（整理换行、超长时截断由后端完成）
+async function extractPaperText(pdf) {
+  const res = await Zotero.PDFWorker.getFullText(pdf.id, null, true);
+  return typeof res === "string" ? res : res?.text || "";
+}
+
+// 总结卡：Markdown + 公式渲染，完成后显示「复制」
+function appendAnswerMsg(panel, label) {
+  const doc = panel.els.messages.ownerDocument;
+  const view = { text: "" };
+  view.note = h(doc, "div", { className: "ait-msg-note", hidden: "" });
+  view.body = h(doc, "div");
+  view.content = h(doc, "div", { className: "ait-msg-content ait-streaming" }, [view.note, view.body]);
+  const copyBtn = h(doc, "button", { className: "ait-mini-btn", type: "button", text: "复制",
+    onclick: () => copyText(doc, view.text, copyBtn) });
+  view.actions = h(doc, "div", { className: "ait-card-actions", hidden: "" }, [copyBtn]);
+  const card = h(doc, "div", { className: "ait-msg ait-msg-ai" }, [
+    h(doc, "div", { className: "ait-msg-header" }, [
+      h(doc, "span", { className: "ait-avatar", text: "AI" }),
+      h(doc, "span", { className: "ait-msg-label", text: label }),
+    ]),
+    view.content,
+    view.actions,
+  ]);
+  renderAnswer(view, doc, "", true);
+  (panel.els.turn || startTurn(panel)).appendChild(card);
+  scrollTurnToTop(panel);
+  return view;
+}
+
+function renderAnswer(view, doc, text, streaming) {
+  view.text = text;
+  const frag = renderToDOM(text, doc, { math: true });
+  if (streaming) {
+    const cur = doc.createElementNS(HTML_NS, "span");
+    cur.className = "ait-cursor";
+    frag.appendChild(cur);
+  }
+  view.body.replaceChildren(frag);
+}
+
+// 提取当前 PDF 全文（含参考文献），交给后端总结；不保留对话上下文
+async function summarizePaper(panel) {
+  if (panel.state.pending) return;
+  const doc = panel.els.messages?.ownerDocument;
+  if (!doc) return;
+  panel.state.pending = true;
+
+  let view = null;
+  try {
+    const pdf = await currentPdf(panel);
+    if (!pdf) throw new Error("没有找到 PDF：请在阅读器中打开论文，或在文库中选中带 PDF 的条目");
+    const title = paperTitle(pdf);
+    appendUserMsg(panel, title, "总结论文");
+    view = appendAnswerMsg(panel, "论文总结");
+
+    setStatus(panel, "读取论文…", true);
+    const text = await extractPaperText(pdf);
+    if (!text.trim()) throw new Error("没有从 PDF 中提取到文字，可能是扫描版 PDF");
+
+    setStatus(panel, "总结中…", true);
+    const done = await streamTask(`${panel.state.apiBase}/summarize`, { text, title }, (ev, fields) => {
+      if (ev.type === "status") setStatus(panel, ev.text, true);
+      else if (ev.type === "notice") { view.note.textContent = ev.text; view.note.hidden = false; }
+      else if (ev.field === "text") renderAnswer(view, doc, fields.text, true);
+    });
+
+    renderAnswer(view, doc, done.fields.text || "", false);
+    view.content.className = "ait-msg-content";
+    view.actions.hidden = false;
+    setStatus(panel, done.status || "完成", false);
+  } catch (err) {
+    Zotero.debug(`[InkBridge] summarizePaper 失败: ${err?.stack || err?.message || err}`);
+    if (!view) { appendUserMsg(panel, "/summary", "命令"); view = appendAnswerMsg(panel, "论文总结"); }
+    view.content.className = "ait-msg-content ait-error";
+    view.content.textContent = "失败：" + (err?.message || "未知错误");
     setStatus(panel, "失败", false);
   }
 
@@ -1474,62 +1449,60 @@ function openRequest(xhr, method, url) {
   } catch (_) {}
 }
 
-// 服务是否可用：vLLM 查 /v1/models，发音服务查 /health，3 秒超时
-function pingService(base, path = "/v1/models") {
-  return new Promise(resolve => {
+// 服务地址部分（协议 + 主机 + 端口），用于错误提示
+function originOf(url) {
+  return url.replace(/^(https?:\/\/[^/]+).*$/, "$1");
+}
+
+// 传入 body 时以 JSON 发送；连接失败、超时或非 200 时 reject
+function requestJSON(method, url, body, timeout) {
+  return new Promise((resolve, reject) => {
     const xhr = newXHR();
-    openRequest(xhr, "GET", base + path);
-    xhr.timeout = 3000;
-    xhr.onload    = () => resolve(xhr.status === 200);
-    xhr.onerror   = () => resolve(false);
-    xhr.ontimeout = () => resolve(false);
-    try { xhr.send(); } catch (_) { resolve(false); }
+    openRequest(xhr, method, url);
+    if (body != null) xhr.setRequestHeader("Content-Type", "application/json");
+    xhr.timeout = timeout;
+    xhr.onload = () => {
+      if (xhr.status !== 200) { reject(new Error(`HTTP ${xhr.status}`)); return; }
+      try { resolve(JSON.parse(xhr.responseText || "null")); } catch (_) { resolve(null); }
+    };
+    xhr.onerror   = () => reject(new Error(`无法连接到 ${originOf(url)}，请确认服务已启动`));
+    xhr.ontimeout = () => reject(new Error("连接超时"));
+    try { xhr.send(body == null ? null : JSON.stringify(body)); } catch (e) { reject(e); }
   });
 }
 
 // ── 设置页接口（preferences.js 通过 Zotero.InkBridge 调用）───────────────
 
-// 检测三个服务与词典：{ apiBase, ocrApiBase, ttsApiBase: bool, dictPath: "ok" | "old" | "invalid" | "unset" }
+// 检测两个服务：{ api: { reachable, ok, model, ocr }, aux: { reachable, tts, dict, rows } }
 async function checkServices() {
-  const { apiBase, ocrApiBase, ttsApiBase, dictPath } = readSettings();
-  const [mt, ocr, tts, conn] = await Promise.all([
-    pingService(apiBase),
-    pingService(ocrApiBase),
-    pingService(ttsApiBase, "/health"),
-    dictPath ? openDict(dictPath) : null,
+  const { apiBase, ttsApiBase } = readSettings();
+  const [api, aux] = await Promise.all([
+    requestJSON("GET", apiBase + "/health", null, 5000).catch(() => null),
+    requestJSON("GET", ttsApiBase + "/health", null, 5000).catch(() => null),
   ]);
-  const dictState = !dictPath ? "unset" : conn ? "ok" : dict.oldFormat ? "old" : "invalid";
-  return { apiBase: mt, ocrApiBase: ocr, ttsApiBase: tts, dictPath: dictState };
+  return {
+    api: { reachable: !!api, ok: api?.status === "ok", model: api?.model || "", ocr: !!api?.backends?.ocr },
+    aux: { reachable: !!aux, tts: !!aux?.tts, dict: aux?.dict || "", rows: aux?.rows || 0 },
+  };
 }
 
-// 用 Zotero 的文件选择框选择词典文件，保存到偏好（面板经偏好观察者自动更新）
-async function pickDictFile(win) {
-  const { FilePicker } = ChromeUtils.importESModule("chrome://zotero/content/modules/filePicker.mjs");
-  const fp = new FilePicker();
-  fp.init(win, "选择词典文件（tools/build_ecdict.py 生成的 .db）", fp.modeOpen);
-  fp.appendFilter("SQLite 词典", "*.db; *.sqlite");
-  fp.appendFilters(fp.filterAll);
-  if (await fp.show() !== fp.returnOK) return null;
-  setPref("dictPath", fp.file);
-  return fp.file;
-}
-
-function xhrSSE(url, jsonBody, onChunk) {
+// 调用后端的流式任务（SSE，事件格式见 tools/pipeline.py）。
+// fields 累积各字段（text / source / translation）的当前文字；onEvent(ev, fields) 每个事件回调一次。
+// 收到 done 时 resolve { status, fields }；error 事件、连接失败或长时间无数据时 reject
+function streamTask(url, body, onEvent) {
   return new Promise((resolve, reject) => {
     const xhr = newXHR();
     openRequest(xhr, "POST", url);
     xhr.setRequestHeader("Content-Type", "application/json");
     // 不用 XHR 的"总时长"超时：流式回答越长总耗时越久，会被误判超时。
-    // 改用"空闲超时"——只要后端还在持续吐字就不算超时。
+    // 改用"空闲超时"——只要后端还在持续输出就不算超时。
     xhr.timeout = 0;
 
-    const win = (typeof Zotero !== "undefined" && Zotero.getMainWindow)
-      ? Zotero.getMainWindow() : null;
-    const IDLE_MS = 90000;  // 90 秒内没有任何新数据才判定超时
+    const win = (typeof Zotero !== "undefined" && Zotero.getMainWindow) ? Zotero.getMainWindow() : null;
+    const IDLE_MS = 120000;   // 120 秒内没有任何新数据才判定超时
+    const fields = {};
     let idleTimer = null;
-
     let offset = 0;
-    let finishReason = null;
     let settled = false;
 
     function clearIdle() {
@@ -1542,55 +1515,58 @@ function xhrSSE(url, jsonBody, onChunk) {
         try { xhr.abort(); } catch (_) {}
       }, IDLE_MS);
     }
-
     function settle(fn) { if (!settled) { settled = true; clearIdle(); fn(); } }
 
-    // 解析 OpenAI 格式的 SSE：data: {"choices":[{"delta":{"content":"..."}}]}，以 data: [DONE] 结束
+    function handle(ev) {
+      if (ev.type === "delta") fields[ev.field] = (fields[ev.field] || "") + ev.text;
+      else if (ev.type === "reset") fields[ev.field] = ev.text;
+      else if (ev.type === "error") {
+        settle(() => reject(new Error(ev.message || "后端出错")));
+        try { xhr.abort(); } catch (_) {}
+        return;
+      }
+      else if (ev.type === "done") { settle(() => resolve({ status: ev.status || "", fields })); return; }
+      try { onEvent(ev, fields); } catch (e) { Zotero.debug(`[InkBridge] 渲染失败: ${e}`); }   // 隔离界面异常
+    }
+
+    // 只消费到最后一个换行，未收完整的行留到下次，避免 JSON 被截断丢字
     function parseNew() {
-      if (xhr.status !== 200) return;  // 错误响应是普通 JSON，交给 onload 处理
-      // 只消费到最后一个换行，未收完整的行留到下次，避免 JSON 被截断丢字
+      if (xhr.status !== 200) return;   // 错误响应是普通 JSON，交给 onload 处理
       const end = xhr.responseText.lastIndexOf("\n") + 1;
       if (end <= offset) return;
-      const newText = xhr.responseText.slice(offset, end);
+      const chunk = xhr.responseText.slice(offset, end);
       offset = end;
-      for (const line of newText.split("\n")) {
+      for (const line of chunk.split("\n")) {
         const trimmed = line.trim();
-        if (!trimmed.startsWith("data:")) continue;
-        const payload = trimmed.slice(5).trim();
-        if (!payload || payload === "[DONE]") continue;
-        let json;
-        try { json = JSON.parse(payload); } catch (_) { continue; }
-        if (json.error) { settle(() => reject(new Error(json.error.message || "stream error"))); return; }
-        const choice = json.choices?.[0];
-        if (choice?.delta?.content) {
-          let result;
-          try { result = onChunk(choice.delta.content); } catch (_) {}  // 隔离 UI 更新异常，不中止流
-          // 回调要求停止：正常返回 "stopped"，不当作错误
-          if (result === "stop") { settle(() => resolve("stopped")); try { xhr.abort(); } catch (_) {} return; }
-        }
-        if (choice?.finish_reason) finishReason = choice.finish_reason;
+        if (!trimmed.startsWith("data:") || settled) continue;
+        let ev;
+        try { ev = JSON.parse(trimmed.slice(5)); } catch (_) { continue; }
+        handle(ev);
       }
     }
 
     function httpError() {
       let msg = `HTTP ${xhr.status}`;
-      try { msg = JSON.parse(xhr.responseText).error?.message || msg; } catch (_) {}
+      try { msg = JSON.parse(xhr.responseText).error || msg; } catch (_) {}
       return new Error(msg);
     }
 
-    xhr.onprogress = () => { armIdle(); try { parseNew(); } catch (e) { settle(() => reject(e)); } };
+    xhr.onprogress = () => {
+      if (settled) return;   // 已收到 done / error：剩余数据不再处理，也不再计时
+      armIdle();
+      try { parseNew(); } catch (e) { settle(() => reject(e)); }
+    };
     xhr.onload     = () => {
       try {
         if (xhr.status !== 200) { settle(() => reject(httpError())); return; }
         parseNew();
-        settle(() => resolve(finishReason));
+        settle(() => reject(new Error("连接意外中断")));   // 正常结束时已在 done 事件中 resolve
       } catch (e) { settle(() => reject(e)); }
     };
-    xhr.onerror    = () => settle(() => reject(new Error(
-      `无法连接到 ${url.replace(/\/v1\/.*$/, "")}，请确认服务已启动`)));
+    xhr.onerror    = () => settle(() => reject(new Error(`无法连接到 ${originOf(url)}，请确认服务已启动`)));
     xhr.ontimeout  = () => settle(() => reject(new Error("请求超时")));
     xhr.onabort    = () => settle(() => reject(new Error("已取消")));
-    xhr.send(jsonBody);
-    armIdle();  // 启动空闲计时；之后每次收到数据都会重置
+    xhr.send(JSON.stringify(body));
+    armIdle();   // 启动空闲计时；之后每次收到数据都会重置
   });
 }
