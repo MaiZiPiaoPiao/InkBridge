@@ -1290,7 +1290,7 @@ async function sendImage(panel, file) {
     view = appendOcrMsg(panel);
     setStatus(panel, "识别中…", true);
 
-    // 后端先识别原文（公式为 LaTeX，表格为 Markdown），再按文本翻译的规则翻译
+    // 后端先识别原文（公式为 LaTeX），再按文本翻译的规则翻译
     const parts = { source: "", translation: "", hasTranslation: false };
     const done = await streamTask(`${panel.state.apiBase}/ocr`, { image: dataURL }, (ev, fields) => {
       if (ev.type === "status") { setStatus(panel, ev.text, true); return; }

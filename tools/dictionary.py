@@ -86,7 +86,8 @@ class Dictionary:
     def lookup(self, q):
         if not self.ok:
             return {"kind": "none"}
-        word = re.sub(r"\s+", " ", re.sub(r"^[^A-Za-z]+|[^A-Za-z]+$", "", q.replace("’", "'").replace("‘", "'")))
+        # 两端只去掉标点、数字等非字母字符；汉字也算字母，所以「你为什么不使用Antigravity?」不会被截成单词去查
+        word = re.sub(r"\s+", " ", strip_non_letters(q.replace("’", "'").replace("‘", "'")))
         if LOOKUP_RE.match(word):
             hit = self.lookup_en(word)
             if hit["entry"]:
@@ -97,6 +98,16 @@ class Dictionary:
             if candidates:
                 return format_zh(term, candidates)
         return {"kind": "none"}
+
+
+def strip_non_letters(text):
+    """去掉两端的非字母字符（标点、数字、空白）；字母按 Unicode 判断，汉字也算"""
+    start, end = 0, len(text)
+    while start < end and not text[start].isalpha():
+        start += 1
+    while end > start and not text[end - 1].isalpha():
+        end -= 1
+    return text[start:end]
 
 
 def parse_exchange(exchange):

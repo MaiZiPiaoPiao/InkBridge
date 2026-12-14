@@ -4,7 +4,7 @@
 
 后端（都只监听 127.0.0.1）：
     mt    Hy-MT2-7B 文本翻译 / 论文总结（vLLM）
-    ocr   HunyuanOCR-1.5 截图识别（vLLM）
+    ocr   PaddleOCR-VL-1.6 截图识别（vLLM）
     tts   Kokoro 发音（tools/tts_server.py）
     词典直接在网关进程内读取 ecdict.db
 
@@ -260,7 +260,7 @@ def main():
     ap.add_argument("--ocr", default="127.0.0.1:18002")
     ap.add_argument("--tts", default="127.0.0.1:18003")
     ap.add_argument("--mt-model", default="hy-mt", help="mt 后端的 --served-model-name")
-    ap.add_argument("--ocr-model", default="hy-ocr", help="ocr 后端的 --served-model-name")
+    ap.add_argument("--ocr-model", default="ocr", help="ocr 后端的 --served-model-name")
     ap.add_argument("--dict-db", help="tools/build_ecdict.py 生成的 ecdict.db")
     ap.add_argument("--access-log", help="访问日志文件；省略则不记录")
     ap.add_argument("--no-log-text", action="store_true", help="访问日志不记录请求 / 结果文本，只记长度")

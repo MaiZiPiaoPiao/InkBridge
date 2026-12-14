@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-一键启动全部后端：Hy-MT2-7B（vLLM）→ HunyuanOCR-1.5（vLLM）→ Kokoro 发音 → 网关（含词典）。
+一键启动全部后端：Hy-MT2-7B（vLLM）→ PaddleOCR-VL-1.6（vLLM）→ Kokoro 发音 → 网关（含词典）。
 请在装有 vLLM 的 conda 环境里运行，所有服务默认共用一张 GPU。
 
     翻译端口 8001：文本翻译、截图识别 + 翻译、论文总结
@@ -15,7 +15,7 @@
 
 用法：
     python3 tools/serve.py [--models <仓库>/models] [--gpu 0] [--mt-dir <models>/Hy-MT2-7B]
-        [--mt-util 0.68] [--ocr-util 0.27] [--skip ocr,tts] [--tts-python /path/to/python]
+        [--mt-util 0.68] [--ocr-util 0.20] [--skip ocr,tts] [--tts-python /path/to/python]
 """
 
 import argparse
@@ -123,24 +123,24 @@ def stop_all(services, log):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="一键启动 Hy-MT2 / HunyuanOCR / Kokoro / 网关")
+    ap = argparse.ArgumentParser(description="一键启动 Hy-MT2 / PaddleOCR-VL / Kokoro / 网关")
     ap.add_argument("--models", default=os.path.join(REPO, "models"), help="模型根目录，默认 <仓库>/models")
     ap.add_argument("--mt-dir", help="默认 <models>/Hy-MT2-7B")
-    ap.add_argument("--ocr-dir", help="默认 <models>/HunyuanOCR-1.5")
+    ap.add_argument("--ocr-dir", help="默认 <models>/PaddleOCR-VL-1.6")
     ap.add_argument("--tts-dir", help="默认 <models>/Kokoro-82M")
     ap.add_argument("--dict-db", help="默认 <models>/ecdict.db，不存在时用 <仓库>/ecdict.db")
     ap.add_argument("--gpu", default="0", help="默认使用的 GPU 编号（CUDA_VISIBLE_DEVICES）")
     ap.add_argument("--mt-gpu", help="Hy-MT2 使用的 GPU，默认同 --gpu")
-    ap.add_argument("--ocr-gpu", help="HunyuanOCR 使用的 GPU，默认同 --gpu")
+    ap.add_argument("--ocr-gpu", help="PaddleOCR-VL 使用的 GPU，默认同 --gpu")
     ap.add_argument("--tts-gpu", help="Kokoro 使用的 GPU，默认同 --gpu")
     ap.add_argument("--mt-util", default="0.68", help="Hy-MT2 的 --gpu-memory-utilization（bf16 权重约 14 GiB）")
-    ap.add_argument("--ocr-util", default="0.27", help="HunyuanOCR 的 --gpu-memory-utilization（约需 5.6 GiB）")
+    ap.add_argument("--ocr-util", default="0.20", help="PaddleOCR-VL 的 --gpu-memory-utilization（实际需要约 3.6 GiB，余下为 KV 缓存）")
     ap.add_argument("--mt-max-len", default="4096", help="Hy-MT2 的 --max-model-len；调大需要同时调高 --mt-util")
     ap.add_argument("--ocr-max-len", default="8192")
     ap.add_argument("--mt-eager", action="store_true", help="Hy-MT2 加 --enforce-eager（关闭 CUDA 图，较慢但更稳）")
-    ap.add_argument("--ocr-eager", action="store_true", help="HunyuanOCR 加 --enforce-eager")
+    ap.add_argument("--ocr-eager", action="store_true", help="PaddleOCR-VL 加 --enforce-eager（关闭 CUDA 图）")
     ap.add_argument("--mt-extra", default="", help="追加给 Hy-MT2 vllm serve 的参数（一个字符串）")
-    ap.add_argument("--ocr-extra", default="", help="追加给 HunyuanOCR vllm serve 的参数")
+    ap.add_argument("--ocr-extra", default="", help="追加给 PaddleOCR-VL vllm serve 的参数")
     ap.add_argument("--tts-python", default=sys.executable, help="运行发音服务的 Python（需装有 kokoro）")
     ap.add_argument("--tts-device", default="cuda")
     ap.add_argument("--host", default="0.0.0.0", help="网关监听地址；后端固定 127.0.0.1")
@@ -154,7 +154,7 @@ def main():
     log, child = setup_logging(args.log_dir)
     models = os.path.expanduser(args.models)
     mt_dir = args.mt_dir or os.path.join(models, "Hy-MT2-7B")
-    ocr_dir = args.ocr_dir or os.path.join(models, "HunyuanOCR-1.5")
+    ocr_dir = args.ocr_dir or os.path.join(models, "PaddleOCR-VL-1.6")
     tts_dir = args.tts_dir or os.path.join(models, "Kokoro-82M")
     dict_db = args.dict_db or next(
         (p for p in (os.path.join(models, "ecdict.db"), os.path.join(REPO, "ecdict.db")) if os.path.isfile(p)),
@@ -166,10 +166,11 @@ def main():
         cmd = [py, "-m", "vllm.entrypoints.cli.main", "serve", model_dir,
                "--served-model-name", name, "--host", "127.0.0.1", "--port", str(port),
                "--trust-remote-code", "--max-model-len", max_len, "--gpu-memory-utilization", util]
-        if eager:   # 默认启用 CUDA 图（解码更快）；若模型与 CUDA 图冲突，用 --mt-eager / --ocr-eager 回退
+        if eager:   # 关闭 torch.compile 与 CUDA 图；两个模型都是 vLLM 原生实现，默认启用 CUDA 图
             cmd.append("--enforce-eager")
-        if ocr:
-            cmd += ["--limit-mm-per-prompt", '{"image":1,"video":0}', "--max-num-batched-tokens", max_len]
+        if ocr:     # 每张截图都不同，前缀缓存与多模态预处理缓存没有收益（PaddleOCR-VL 官方 vLLM 配置）
+            cmd += ["--limit-mm-per-prompt", '{"image":1,"video":0}', "--max-num-batched-tokens", max_len,
+                    "--no-enable-prefix-caching", "--mm-processor-cache-gb", "0"]
         return cmd + extra.split()
 
     def gpu_env(own):
@@ -179,7 +180,7 @@ def main():
     services = [
         Service("mt", vllm(mt_dir, "hy-mt", 18001, args.mt_util, args.mt_max_len, args.mt_extra, eager=args.mt_eager),
                 18001, "/v1/models", {**vllm_env, **gpu_env(args.mt_gpu)}),
-        Service("ocr", vllm(ocr_dir, "hy-ocr", 18002, args.ocr_util, args.ocr_max_len, args.ocr_extra,
+        Service("ocr", vllm(ocr_dir, "ocr", 18002, args.ocr_util, args.ocr_max_len, args.ocr_extra,
                             ocr=True, eager=args.ocr_eager),
                 18002, "/v1/models", {**vllm_env, **gpu_env(args.ocr_gpu)}),
         Service("tts", [args.tts_python, os.path.join(TOOLS, "tts_server.py"), "--model-dir", tts_dir,

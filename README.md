@@ -13,7 +13,7 @@ Zotero PDF 阅读器里的中英学术互译：选中即译、单词查词、带
 | 端口 | 功能                                   | 使用的模型 / 数据                         |
 | ---- | -------------------------------------- | ----------------------------------------- |
 | 8001 | 文本翻译、论文总结                     | [Hy-MT2-7B](https://modelscope.cn/models/Tencent-Hunyuan/Hy-MT2-7B)（vLLM） |
-|      | 截图识别（识别后再交给文本翻译）       | [HunyuanOCR-1.5](https://huggingface.co/tencent/HunyuanOCR)（vLLM） |
+|      | 截图识别（识别后再交给文本翻译）       | [PaddleOCR-VL-1.6](https://modelscope.cn/models/PaddlePaddle/PaddleOCR-VL-1.6)（vLLM） |
 | 8002 | 发音                                   | [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M)（GPU） |
 |      | 英文查词、中文词反查英文               | [ECDICT](https://github.com/skywind3000/ECDICT)（约 77 万词条） |
 
@@ -60,7 +60,7 @@ python -c "import spacy; spacy.load('en_core_web_sm'); print('ok')"
 ```
 models/
 ├── Hy-MT2-7B/          或 Hy-MT2-7B-FP8/（二选一或都下载）
-├── HunyuanOCR-1.5/
+├── PaddleOCR-VL-1.6/
 ├── Kokoro-82M/         config.json、kokoro-v1_0.pth、voices/af_heart.pt、voices/bf_emma.pt
 └── ecdict.db
 ```
@@ -73,9 +73,8 @@ pip install modelscope
 modelscope download --model Tencent-Hunyuan/Hy-MT2-7B --local_dir models/Hy-MT2-7B
 modelscope download --model Tencent-Hunyuan/Hy-MT2-7B-FP8 --local_dir models/Hy-MT2-7B-FP8
 
-# 截图识别（约 2.3 GB；仓库根目录即 1.5 版本，其余子目录不需要）
-hf download tencent/HunyuanOCR --exclude 'v1.0/*' --exclude 'dflash/*' --exclude 'assets/*' \
-    --local-dir models/HunyuanOCR-1.5
+# 截图识别（约 1.9 GB）
+modelscope download --model PaddlePaddle/PaddleOCR-VL-1.6 --local_dir models/PaddleOCR-VL-1.6
 
 # 发音（美音 af_heart、英音 bf_emma）
 hf download hexgrad/Kokoro-82M config.json kokoro-v1_0.pth voices/af_heart.pt voices/bf_emma.pt \
@@ -103,10 +102,10 @@ python tools/serve.py --gpu 0 --mt-dir models/Hy-MT2-7B-FP8     # FP8 版
 | --- | --- | --- |
 | `--gpu` | `0` | 使用的显卡；可用 `--mt-gpu`、`--ocr-gpu`、`--tts-gpu` 把服务分到不同显卡 |
 | `--mt-dir` | `models/Hy-MT2-7B` | 翻译模型目录 |
-| `--mt-util` / `--ocr-util` | `0.68` / `0.27` | 两个 vLLM 的 `--gpu-memory-utilization` |
+| `--mt-util` / `--ocr-util` | `0.68` / `0.20` | 两个 vLLM 的 `--gpu-memory-utilization` |
 | `--mt-max-len` | `4096` | 翻译模型的上下文长度。论文总结需要较长的上下文，显存允许时建议 `8192`（Hy-MT2 的上限） |
 | `--skip` | 无 | 跳过部分服务，如 `--skip ocr,tts` |
-| `--mt-eager` / `--ocr-eager` | 关 | 关闭 CUDA 图。默认开启 CUDA 图以加快解码，启动失败时再加上 |
+| `--mt-eager` / `--ocr-eager` | 关 | 对应模型关闭 CUDA 图（`--enforce-eager`）。默认开启以加快解码，启动失败时再加上 |
 | `--host` | `0.0.0.0` | 网关监听地址；只在本机使用时改为 `127.0.0.1` |
 | `--no-log-text` | 关 | 访问日志不记录翻译文本 |
 
@@ -121,12 +120,12 @@ python tools/serve.py --gpu 0 --mt-dir models/Hy-MT2-7B-FP8     # FP8 版
 
 ### 显存
 
-两个 vLLM 的 `--gpu-memory-utilization` 都按整张卡的显存计算，两者之和加上 Kokoro（约 1 GiB）不能超过显卡容量。以 24 GB 显卡为例：
+两个 vLLM 的 `--gpu-memory-utilization` 都按整张卡的显存计算。这个比例不是硬上限，vLLM 运行时会略微超出（实测翻译模型超出约 0.5 GiB），所以两者之和加上 Kokoro（约 1 GiB）之外，还要再留出 1 GiB 以上的余量，否则会在运行中途显存不足。以 24 GB 显卡为例：
 
 - **FP8 版**：默认参数即可，翻译模型的 KV 缓存约 7 GiB，可以把 `--mt-max-len` 提高到 8192。
 - **bf16 版**：权重占 14 GiB，默认的 0.68 只给 KV 缓存留出约 1.5 GiB，所以 `--mt-max-len` 保持 4096。显存不够时，可以把截图识别和发音放到另一张卡：`--ocr-gpu 1 --tts-gpu 1`。
 
-截图识别实际需要约 5.6 GiB，`--ocr-util` 换算下来不能低于这个值。
+截图识别的权重 1.9 GiB，加上视觉编码器的激活和 CUDA 图，共需要约 3.6 GiB，`--ocr-util` 不要低于 0.18（24 GB 显卡）。默认的 0.20 还会留出约 1.1 GiB KV 缓存（约 6 万 token），单次识别最多只用 5400 token 左右。
 
 ## 远程访问
 
@@ -176,6 +175,7 @@ python tools/serve.py --gpu 0 --mt-dir models/Hy-MT2-7B-FP8     # FP8 版
 - [KaTeX](https://katex.org/)：MIT，见 `zotero-plugin/chrome/content/lib/KATEX_LICENSE`
 - [ECDICT](https://github.com/skywind3000/ECDICT)：MIT
 - [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M)、[kokoro](https://github.com/hexgrad/kokoro)：Apache-2.0
-- [Hy-MT2](https://github.com/Tencent-Hunyuan/Hy-MT2)、[HunyuanOCR](https://huggingface.co/tencent/HunyuanOCR)：遵循腾讯混元各自的许可协议
+- [Hy-MT2](https://github.com/Tencent-Hunyuan/Hy-MT2)：遵循腾讯混元的许可协议
+- [PaddleOCR-VL](https://github.com/PaddlePaddle/PaddleOCR)：Apache-2.0
 
 模型权重和词典数据都不包含在本仓库中。
