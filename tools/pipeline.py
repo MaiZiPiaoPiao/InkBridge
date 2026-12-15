@@ -69,17 +69,193 @@ def output_estimate(text, english):
 
 
 # ── 截图识别 ──
-# PaddleOCR-VL 只认固定的任务提示词（OCR: / Table Recognition: / Formula Recognition: …），不接受自由指令。
-# "OCR:" 按阅读顺序输出纯文本，行内公式为 \(...\) 形式的 LaTeX；表格任务输出 <fcel> 等私有标记，不适合直接翻译
-OCR_PROMPT = "OCR:"
+# PaddleOCR-VL 只认固定的任务提示词（OCR: / Table Recognition: / Formula Recognition: / Spotting: …），
+# 不接受自由指令。这里用 "Spotting:"：逐行输出文字，每行后跟四个角点坐标（8 个 <|LOC_n|>，0–1000 归一化），
+# 行间公式写成 \[…\]，行内公式写成 \(…\)。实测比 "OCR:" 稳定（"OCR:" 不区分行间公式，复杂公式时对时错），
+# 代价是按视觉行输出，需要按坐标合并段落、把单独识别出的公式编号挂到公式上（layout_spotting）
+OCR_PROMPT = "Spotting:"
 OCR_SAMPLING = {"temperature": 0}   # 贪心解码，识别结果稳定
 OCR_MAX_TOKENS = 4096
 OCR_MAX_SIDE = 2048                 # 截图长边超过该像素时先等比缩小，减少传输；模型处理器还会缩到约 100 万像素以内
+OCR_UPSCALE_BELOW = 1500            # 长宽都小于该像素时放大 2 倍（官方对 Spotting 的预处理）
 
 
 def clean_ocr(raw):
     """去掉模型偶尔包在外面的代码围栏（```markdown … ```）"""
     return re.sub(r"```[a-z]*\n?", "", raw, flags=re.I).strip()
+
+
+LOC_RE = re.compile(r"<\|LOC_(\d+)\|>")
+LOC_RUN_RE = re.compile(r"((?:<\|LOC_\d+\|>)+)")
+EQ_NUMBER_RE = re.compile(r"^[(（]\s*([\w.\-]{1,8})\s*[)）]$")   # 单独一项的公式编号，如 (14)、(A.1)
+
+
+def spotting_preview(raw):
+    """识别过程中的预览：去掉坐标（包括末尾还没输出完整的半个坐标），每项一行"""
+    text = LOC_RE.sub("", clean_ocr(raw))
+    return re.sub(r"<[|A-Z_\d]*$", "", text).rstrip()
+
+
+class SpotItem:
+    def __init__(self, text, box):
+        self.text = text
+        self.box = box   # (x0, y0, x1, y1) 像素；最后一项被截断时没有坐标，为 None
+
+    @property
+    def height(self):
+        return self.box[3] - self.box[1]
+
+
+def parse_spotting(raw, size):
+    """拆成 [SpotItem]：文字与其后的一串坐标为一项；坐标按图片尺寸换算成像素，使横纵距离可比"""
+    w, h = size or (1000, 1000)
+    parts = LOC_RUN_RE.split(clean_ocr(raw))
+    items = []
+    for i in range(0, len(parts), 2):
+        text = " ".join(parts[i].split())   # 公式内部的换行一并合并
+        if not text:
+            continue
+        box = None
+        if i + 1 < len(parts):
+            nums = [int(n) for n in LOC_RE.findall(parts[i + 1])]
+            xs, ys = nums[0::2], nums[1::2]
+            if xs and ys:
+                box = (min(xs) * w / 1000, min(ys) * h / 1000, max(xs) * w / 1000, max(ys) * h / 1000)
+        items.append(SpotItem(text, box))
+    return items
+
+
+def join_lines(a, b):
+    """把段落的下一行接到上一行：行末连字符断词直接拼接；中文两侧不加空格；其余加一个空格"""
+    if re.search(r"[A-Za-z]-$", a) and re.match(r"[a-z]", b):
+        return a[:-1] + b
+    if HAN_RE.match(a[-1:]) or HAN_RE.match(b[:1]) or a[-1:] in "，。；：！？、）》」』”":
+        return a + b
+    return a + " " + b
+
+
+def attach_numbers(items, displays):
+    """单独识别出的公式编号挂到纵向重叠最多（或最近）的行间公式上，改为 \\tag{…}；返回剩下的项"""
+    rest = []
+    for it in items:
+        m = EQ_NUMBER_RE.match(it.text)
+        if not (m and it.box and displays):
+            rest.append(it)
+            continue
+
+        def score(d):
+            overlap = min(d.box[3], it.box[3]) - max(d.box[1], it.box[1])
+            centre = abs((d.box[1] + d.box[3]) - (it.box[1] + it.box[3])) / 2
+            return overlap if overlap > 0 else -centre
+
+        cands = [d for d in displays if d.box and d.box[0] <= it.box[0]]
+        best = max(cands, key=score, default=None)
+        if best is None or score(best) < -2 * max(it.height, 1) or "\\tag" in best.text:
+            rest.append(it)
+            continue
+        best.text = best.text[:-2].rstrip() + " \\tag{%s}$$" % m.group(1)
+    return rest
+
+
+def same_row(a, b):
+    """b 在 a 右侧且两者纵向重叠超过较矮一项的一半：同一视觉行"""
+    if not (a.box and b.box) or b.box[0] < a.box[2] - 0.5 * min(a.height, b.height):
+        return False
+    overlap = min(a.box[3], b.box[3]) - max(a.box[1], b.box[1])
+    return overlap > 0.5 * min(a.height, b.height)
+
+
+def merge_row_displays(items):
+    """同一视觉行上被拆成几项的行间公式（如 "A, B, C"）合并成一个，中间用 \\quad 隔开"""
+    out = []
+    for it in items:
+        prev = out[-1] if out else None
+        if it.display and prev is not None and prev.display and same_row(prev, it):
+            prev.text = prev.text[:-2].rstrip() + r" \quad " + it.text[2:].lstrip()
+            prev.box = (prev.box[0], min(prev.box[1], it.box[1]), it.box[2], max(prev.box[3], it.box[3]))
+        else:
+            out.append(it)
+    return out
+
+
+def layout_spotting(raw, size):
+    """Spotting 的逐行结果 → 段落文本：行间公式单独成段（$$…$$），文字行按坐标合并成段落，段落之间空一行"""
+    items = parse_spotting(raw, size)
+    for it in items:
+        it.text = normalize_math_line(it.text)   # \(…\) → $…$；整行只有公式的 → $$…$$
+        it.display = it.text.startswith("$$") and it.text.endswith("$$")
+    items = merge_row_displays(items)
+    displays = [it for it in items if it.display]
+    items = attach_numbers(items, displays)
+
+    texts = [it for it in items if not it.display and it.box]
+    line_h = sorted(it.height for it in texts)[len(texts) // 2] if texts else 0
+    right = max((it.box[2] for it in texts), default=0)
+
+    def continues(prev, cur):
+        if not (prev.box and cur.box):
+            return True
+        gap = cur.box[1] - prev.box[3]
+        if gap > 0.8 * line_h or gap < -0.5 * line_h:      # 段间距，或跳到了上方（换栏）
+            return False
+        if cur.box[0] - prev.box[0] > 1.2 * line_h:         # 首行缩进
+            return False
+        if prev.box[2] < right - 3 * line_h:                # 上一行没写满：段落末行或标题
+            return False
+        return True
+
+    blocks, para, prev = [], "", None
+    for it in items:
+        if it.display:
+            if para:
+                blocks.append(para)
+            blocks.append(it.text)
+            para, prev = "", None
+        elif para and prev is not None and continues(prev, it):
+            para, prev = join_lines(para, it.text), it
+        else:
+            if para:
+                blocks.append(para)
+            para, prev = it.text, it
+    if para:
+        blocks.append(para)
+    return "\n\n".join(blocks)
+
+
+# 一个公式。识别模型和翻译模型都会给出不配对的定界符（如 "$…\tag{1}\)"、"$…\$"），
+# 所以开、闭定界符分别匹配：\( \[ $$ $ 与 \) \] $$ \$ $
+MATH_TOKEN_RE = re.compile(r"(\$\$|\$|\\\(|\\\[)((?:(?!\$|\\\)|\\\]).)+?)(?:\$\$|\\\$|\$|\\\)|\\\])")
+SEP_GAP_RE = re.compile(r"^[ \t]*[,;，；]?[ \t]*$")   # 同一行几个公式之间只有逗号、分号
+TAIL_GAP_RE = re.compile(
+    r"^[ \t]*(?P<p>[,.;:，。；：]?)[ \t]*(?:[(（][ \t]*(?P<n>[\w.\-]{1,8})[ \t]*[)）])?[ \t]*(?P<q>[,.;，。；]?)[ \t]*$")
+
+
+def normalize_math_line(line):
+    tokens = list(MATH_TOKEN_RE.finditer(line))
+    if not tokens:
+        return line
+    gaps = [line[:tokens[0].start()]]
+    gaps += [line[a.end():b.start()] for a, b in zip(tokens, tokens[1:])]
+    tail = TAIL_GAP_RE.match(line[tokens[-1].end():])
+    if not gaps[0].strip() and all(SEP_GAP_RE.match(g) for g in gaps[1:]) and tail:
+        # 整行只有公式：行间公式（Spotting 的 \[…\]；或识别 / 翻译模型把行间公式写成了 \(…\)、$…$）
+        tex = ""
+        for gap, m in zip(gaps, tokens):
+            sep = gap.strip()
+            tex += (sep + r"\quad " if sep else "") + m.group(2).strip()
+        punct = tail.group("p") or tail.group("q") or ""
+        if tail.group("n") and "\\tag" not in tex:
+            return "$$%s%s \\tag{%s}$$" % (tex, punct, tail.group("n"))
+        return "$$" + tex + punct + "$$"
+    # 句中公式：统一为 $…$；原本是 $$ / \[ 的仍按行间公式
+    return MATH_TOKEN_RE.sub(
+        lambda m: ("$$%s$$" if m.group(1) in ("$$", "\\[") else "$%s$") % m.group(2).strip(), line)
+
+
+def normalize_math(text):
+    """译文的公式整理：翻译模型偶尔改坏定界符（如 "$…\\$"），统一为 $…$ / $$…$$；
+    整行只有公式（可以有几个，用逗号隔开，可带编号）的仍按行间公式 $$…$$，编号改为 \\tag{…}"""
+    return "\n".join(normalize_math_line(line) for line in text.split("\n"))
 
 
 # ── 论文总结 ──
@@ -258,9 +434,18 @@ class FieldStream:
             self.send({"type": "reset", "field": self.field, "text": text})
         self.text = text
 
+    def finish(self, fn):
+        """输出结束后再整体整理一次（如行间公式改写），有变化时用 reset 整体替换"""
+        text = fn(self.text)
+        if text != self.text:
+            self.send({"type": "reset", "field": self.field, "text": text})
+            self.text = text
+        return text
+
 
 def prepare_image(data_url):
-    """截图统一转为 PNG：透明背景填白，长边超过 OCR_MAX_SIDE 时等比缩小。没有 Pillow 时原样使用"""
+    """截图统一转为 PNG：透明背景填白，长边超过 OCR_MAX_SIDE 时等比缩小，长宽都小于 OCR_UPSCALE_BELOW 时放大 2 倍。
+    返回 (data URL, 处理后的尺寸)；没有 Pillow 时原样使用，尺寸为 None"""
     m = re.match(r"^data:image/[\w.+-]+;base64,(.*)$", data_url, re.S)
     if not m:
         raise TaskError("图片格式不正确（需要 data:image/...;base64 格式）")
@@ -287,6 +472,8 @@ def prepare_image(data_url):
     scale = min(1.0, OCR_MAX_SIDE / max(img.size))
     if scale < 1:
         img = img.resize((max(1, round(img.width * scale)), max(1, round(img.height * scale))), Image.LANCZOS)
+    if max(img.size) < OCR_UPSCALE_BELOW:
+        img = img.resize((img.width * 2, img.height * 2), Image.LANCZOS)
     buf = io.BytesIO()
     img.save(buf, "PNG")
     return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode(), img.size
@@ -327,8 +514,9 @@ class Pipelines:
             raise TaskError(f"原文过长，超出翻译模型的上下文长度（{max_len} token）")
         return source, truncated, min(want, room)
 
-    def translate(self, source, send, field):
-        """翻译 source，译文以 field 字段流式发出；返回 (译文, finish_reason, 是否截断, 是否译成英文)"""
+    def translate(self, source, send, field, finalize=None):
+        """翻译 source，译文以 field 字段流式发出；返回 (译文, finish_reason, 是否截断, 是否译成英文)。
+        finalize：译文结束后的整理函数"""
         english = to_english(source)
         source, truncated, max_tokens = self.fit_translation(source, english)
         body = {
@@ -343,6 +531,8 @@ class Pipelines:
                 if delta:
                     out.push(delta)
                 finish = reason or finish
+        if finalize:
+            out.finish(finalize)
         return out.text, finish, truncated, english
 
     def run_translate(self, data, send):
@@ -370,14 +560,16 @@ class Pipelines:
             "max_tokens": OCR_MAX_TOKENS,
             **OCR_SAMPLING,
         }
-        source, ocr_finish = FieldStream(send, "source", clean_ocr), None
+        # 识别过程中逐行预览（去掉坐标）；识别完再按坐标整体排版一次
+        source, ocr_finish = FieldStream(send, "source", spotting_preview), None
         with closing(self.ocr.stream_chat(body)) as chunks:
             for delta, reason in chunks:
                 if delta:
                     source.push(delta)
                 ocr_finish = reason or ocr_finish
+        source.finish(lambda _: layout_spotting(source.raw, size))
         record = {"image_size": size, "image_base64_chars": len(image), "source": source.text,
-                  "ocr_finish_reason": ocr_finish}
+                  "ocr_raw": source.raw, "ocr_finish_reason": ocr_finish}
         if not source.text:
             send({"type": "done", "status": "完成（未识别到文字）"})
             return record
@@ -385,7 +577,8 @@ class Pipelines:
         english = to_english(source.text)
         send({"type": "phase", "phase": "translate", "direction": "en" if english else "zh"})
         send({"type": "status", "text": "翻译中…"})
-        translation, finish, truncated, _ = self.translate(source.text, send, "translation")
+        translation, finish, truncated, _ = self.translate(source.text, send, "translation",
+                                                           finalize=normalize_math)
         status = ("完成（已达长度上限）" if "length" in (ocr_finish, finish)
                   else "完成（原文过长，译文已截断）" if truncated
                   else "完成" if translation else "完成（模型未给出译文）")
