@@ -106,7 +106,9 @@ async function startup({ id, version, resourceURI, rootURI }, reason) {
   try {
     const scope = {};
     scope.self = scope;   // KaTeX 的 UMD 包装会把 katex 挂到 self 上
-    Services.scriptloader.loadSubScript(rootURI + "chrome/content/lib/katex.min.js", scope);
+    // Zotero 11 起加载 jar:/file: 脚本必须显式传 allowUnsafeURL
+    Services.scriptloader.loadSubScriptWithOptions(
+      rootURI + "chrome/content/lib/katex.min.js", { target: scope, allowUnsafeURL: true });
     katex = scope.katex || null;
   } catch (e) {
     Zotero.debug(`[InkBridge] KaTeX 加载失败: ${e}`);
